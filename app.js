@@ -1,0 +1,384 @@
+'use strict';
+const app = document.getElementById('app');
+const sheet = document.getElementById('sheet');
+const KINDS = [['rating','Rating'],['warning','Archive Warning'],['category','Category'],['fandom','Fandom'],
+  ['relationship','Relationship'],['character','Character'],['freeform','Additional Tags']];
+const BLOCKS = 'p,h1,h2,h3,h4,h5,h6,li,pre,hr';
+const filter = { q: '', tags: new Map() }; // key -> 'on' (include) or 'off' (exclude)
+
+/* ---------- storage ---------- */
+let db;
+function openDB() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('shelf', 1);
+    r.onupgradeneeded = () => {
+      for (const s of ['books', 'content', 'places']) r.result.createObjectStore(s, { keyPath: 'id' });
+      r.result.createObjectStore('notes', { keyPath: 'id' });
+    };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+function tx(store, mode, fn) {
+  return new Promise((res, rej) => {
+    const t = db.transaction(store, mode);
+    const r = fn(t.objectStore(store));
+    t.oncomplete = () => res(r && r.result);
+    t.onerror = t.onabort = () => rej(t.error);
+  });
+}
+const get = (s, id) => tx(s, 'readonly', o => o.get(id));
+const all = s => tx(s, 'readonly', o => o.getAll());
+const put = (s, v) => tx(s, 'readwrite', o => o.put(v));
+const del = (s, id) => tx(s, 'readwrite', o => o.delete(id));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+/* ---------- small DOM helper ---------- */
+function el(tag, props, ...kids) {
+  const e = Object.assign(document.createElement(tag), props || {});
+  e.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false));
+  return e;
+}
+const btn = (label, onclick, cls = '') => el('button', { type: 'button', onclick, className: cls }, label);
+function openSheet(...kids) {
+  sheet.replaceChildren(...kids.flat(), el('div', { className: 'row' }, btn('Close', () => sheet.close())));
+  if (!sheet.open) sheet.showModal();
+}
+
+/* ---------- cleaning imported HTML: allowlist tags, drop all attributes ---------- */
+const OK = new Set(['P','BR','HR','EM','I','STRONG','B','U','S','STRIKE','DEL','SUB','SUP','SMALL','BIG','H1','H2','H3','H4','H5','H6',
+  'BLOCKQUOTE','UL','OL','LI','PRE','CODE','CENTER','TABLE','THEAD','TBODY','TR','TD','TH','DL','DT','DD','A','DIV','SPAN']);
+const DROP = new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','TEMPLATE','NOSCRIPT','HEAD','TITLE','SVG','MATH','FORM','SELECT','TEXTAREA','BUTTON']);
+function clean(node) {
+  const out = document.createDocumentFragment();
+  for (const n of node.childNodes) {
+    if (n.nodeType === 3) out.append(n.textContent);
+    if (n.nodeType !== 1) continue;
+    const name = n.nodeName.toUpperCase();
+    if (DROP.has(name)) continue;
+    if (!OK.has(name)) { out.append(clean(n)); continue; }
+    const c = document.createElement(name);
+    const href = name === 'A' && n.getAttribute('href');
+    if (href && /^https?:\/\//i.test(href)) { c.href = href; c.target = '_blank'; c.rel = 'noopener noreferrer'; }
+    c.append(clean(n));
+    out.append(c);
+  }
+  return out;
+}
+const cleanHTML = node => { const d = el('div'); d.append(clean(node)); return d.innerHTML; };
+const text = n => (n ? n.textContent.replace(/\s+/g, ' ').trim() : '');
+const esc = s => el('div', { textContent: s }).innerHTML;
+const textToHTML = s => s.replace(/\r/g, '').split(/\n\s*\n/).filter(p => p.trim())
+  .map(p => '<p>' + esc(p.trim()).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\*(.+?)\*/g, '<em>$1</em>').replace(/\n/g, '<br>') + '</p>').join('');
+const emptyTags = () => Object.fromEntries(KINDS.map(([k]) => [k, []]));
+
+/* ---------- AO3 parsing (shared by HTML and EPUB) ---------- */
+function readAO3Meta(doc, book) {
+  let found = false;
+  for (const dt of doc.querySelectorAll('dl dt')) {
+    const label = text(dt).replace(/:$/, '').toLowerCase().replace(/s$/, '');
+    const kind = KINDS.find(([, l]) => l.toLowerCase().replace(/s$/, '') === label);
+    const dd = dt.nextElementSibling;
+    if (!kind || !dd) continue;
+    const links = [...dd.querySelectorAll('a')].map(text);
+    const values = (links.length ? links : text(dd).split(',')).map(s => s.trim()).filter(Boolean);
+    book.tags[kind[0]] = [...new Set([...book.tags[kind[0]], ...values])];
+    found = true;
+  }
+  for (const p of doc.querySelectorAll('p')) {
+    if (text(p) === 'Summary' && p.nextElementSibling?.tagName === 'BLOCKQUOTE') book.summary = text(p.nextElementSibling);
+  }
+  return found;
+}
+
+function parseHTML(source, name) {
+  const doc = new DOMParser().parseFromString(source, 'text/html');
+  const book = { title: name.replace(/\.[^.]+$/, ''), author: '', summary: '', tags: emptyTags(), chapters: [] };
+  const isAO3 = readAO3Meta(doc, book);
+  const root = doc.querySelector('#chapters');
+  book.title = text(isAO3 && doc.querySelector('#preface h1')) || text(doc.querySelector('h1')) || text(doc.querySelector('title')) || book.title;
+  book.author = text(doc.querySelector('.byline a, a[rel=author]')) || text(doc.querySelector('.byline')).replace(/^by /i, '');
+  if (!root) {
+    book.chapters.push({ title: book.title, html: cleanHTML(doc.body) });
+    return book;
+  }
+  // Multi-chapter downloads alternate heading blocks (.meta) and text blocks (.userstuff).
+  let current = null, pending = '';
+  for (const node of root.children) {
+    if (node.matches('.meta')) {
+      const h = text(node.querySelector('h2, h3'));
+      if (h) pending = h;
+    } else if (node.matches('.userstuff')) {
+      current = { title: pending || 'Chapter ' + (book.chapters.length + 1), html: cleanHTML(node) };
+      book.chapters.push(current);
+      pending = '';
+    }
+  }
+  if (!book.chapters.length) book.chapters.push({ title: book.title, html: cleanHTML(root) });
+  return book;
+}
+
+/* ---------- minimal zip + EPUB ---------- */
+async function unzip(buffer) {
+  const v = new DataView(buffer), bytes = new Uint8Array(buffer), dec = new TextDecoder();
+  let end = buffer.byteLength - 22;
+  while (end >= 0 && v.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) throw new Error('This is not a valid EPUB file.');
+  let p = v.getUint32(end + 16, true);
+  const files = new Map();
+  for (let i = 0, n = v.getUint16(end + 10, true); i < n; i++) {
+    const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true), nameLen = v.getUint16(p + 28, true);
+    const local = v.getUint32(p + 42, true);
+    const name = dec.decode(bytes.subarray(p + 46, p + 46 + nameLen));
+    const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
+    files.set(name, { method, data: bytes.subarray(start, start + size) });
+    p += 46 + nameLen + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+  }
+  return async name => {
+    const f = files.get(name);
+    if (!f) return null;
+    if (f.method === 0) return dec.decode(f.data);
+    const stream = new Blob([f.data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return dec.decode(await new Response(stream).arrayBuffer());
+  };
+}
+
+async function parseEPUB(buffer, name) {
+  const read = await unzip(buffer);
+  const xml = s => new DOMParser().parseFromString(s, 'application/xml');
+  const container = xml(await read('META-INF/container.xml') || '');
+  const path = container.getElementsByTagName('rootfile')[0]?.getAttribute('full-path');
+  if (!path) throw new Error('This EPUB is missing its table of contents.');
+  const opf = xml(await read(path));
+  const base = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
+  const dc = tag => [...opf.getElementsByTagNameNS('http://purl.org/dc/elements/1.1/', tag)].map(text).filter(Boolean);
+  const book = { title: dc('title')[0] || name.replace(/\.epub$/i, ''), author: dc('creator').join(', '), summary: '', tags: emptyTags(), chapters: [] };
+  const items = new Map([...opf.getElementsByTagName('item')].map(i => [i.getAttribute('id'), i.getAttribute('href')]));
+  let isAO3 = false;
+  for (const ref of opf.getElementsByTagName('itemref')) {
+    const href = items.get(ref.getAttribute('idref'));
+    if (!href) continue;
+    const source = await read(base + decodeURIComponent(href));
+    if (!source) continue;
+    const doc = new DOMParser().parseFromString(source.replace(/<\?xml[^>]*\?>/, '').replace(/<title\s*\/>/, ''), 'text/html');
+    if (doc.querySelector('dl dt') && readAO3Meta(doc, book)) { isAO3 = true; continue; } // preface page
+    if (!text(doc.body)) continue;
+    const heading = text(doc.querySelector('h1, h2, h3'));
+    book.chapters.push({ title: heading || 'Part ' + (book.chapters.length + 1), html: cleanHTML(doc.body) });
+  }
+  if (!isAO3) book.tags.freeform = [...new Set(dc('subject'))];
+  if (!book.summary && dc('description')[0]) book.summary = text(new DOMParser().parseFromString(dc('description')[0], 'text/html').body);
+  if (!book.chapters.length) throw new Error('No readable text found in this EPUB.');
+  return book;
+}
+
+async function saveBook(book) {
+  const id = uid();
+  const d = el('div');
+  d.innerHTML = book.chapters.map(c => c.html.replace(/>/g, '> ')).join(' ');
+  const words = (d.textContent.match(/\S+/g) || []).length;
+  const { chapters, ...meta } = book;
+  await put('content', { id, chapters });
+  await put('books', { ...meta, id, words, count: chapters.length, added: Date.now() });
+  navigator.storage?.persist?.();
+  return id;
+}
+
+async function importFiles(files) {
+  const failed = [];
+  for (const f of files) {
+    try {
+      if (/\.json$/i.test(f.name)) await restore(JSON.parse(await f.text()));
+      else if (/\.epub$/i.test(f.name)) await saveBook(await parseEPUB(await f.arrayBuffer(), f.name));
+      else if (/\.html?$/i.test(f.name)) await saveBook(parseHTML(await f.text(), f.name));
+      else if (/\.(txt|md)$/i.test(f.name)) {
+        const title = f.name.replace(/\.[^.]+$/, '');
+        await saveBook({ title, author: '', summary: '', tags: emptyTags(), chapters: [{ title, html: textToHTML(await f.text()) }] });
+      } else throw new Error('Use an EPUB, HTML, TXT or MD file (AO3 offers EPUB and HTML).');
+    } catch (e) { failed.push(f.name + ': ' + e.message); }
+  }
+  await showLibrary();
+  if (failed.length) openSheet(el('h2', {}, 'Could not import'), failed.map(m => el('p', {}, m)));
+}
+
+/* ---------- backup ---------- */
+async function shareFile(name, data, type) {
+  const file = new File([data], name, { type });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = el('a', { href: URL.createObjectURL(file), download: name });
+  document.body.append(a); a.click(); a.remove();
+}
+async function backup() {
+  const data = { app: 'shelf', version: 1 };
+  for (const s of ['books', 'content', 'places', 'notes']) data[s] = await all(s);
+  await shareFile('shelf-backup.json', JSON.stringify(data), 'application/json');
+}
+async function restore(data) {
+  if (data.app !== 'shelf') throw new Error('This is not a Shelf backup.');
+  for (const c of data.content) c.chapters = c.chapters.map(ch => ({
+    title: String(ch.title), html: cleanHTML(new DOMParser().parseFromString(ch.html, 'text/html').body) }));
+  for (const s of ['books', 'content', 'places', 'notes']) for (const v of data[s]) await put(s, v);
+}
+
+/* ---------- library ---------- */
+const bookTags = b => KINDS.flatMap(([k]) => b.tags[k].map(t => k + '|' + t));
+
+async function showLibrary() {
+  history.replaceState(null, '', '#');
+  window.onscroll = null;
+  const books = (await all('books')).sort((a, b) => b.added - a.added);
+  const list = el('div');
+  const draw = () => {
+    const q = filter.q.toLowerCase();
+    const shown = books.filter(b => {
+      const tags = bookTags(b);
+      for (const [key, mode] of filter.tags) if (tags.includes(key) !== (mode === 'on')) return false;
+      return !q || [b.title, b.author, b.summary, ...tags].join(' ').toLowerCase().includes(q);
+    });
+    list.replaceChildren(...shown.map(b => el('div', { className: 'card', onclick: () => showBook(b.id) },
+      el('h2', {}, b.title),
+      el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words'].filter(Boolean).join(' · ')),
+      el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')))));
+    if (!shown.length) list.append(el('p', { className: 'muted' }, books.length ? 'No books match.' : 'No books yet. Import a file or paste a story.'));
+  };
+  const picker = el('input', { type: 'file', multiple: true, hidden: true, onchange: e => importFiles([...e.target.files]) });
+  const search = el('input', { type: 'search', placeholder: 'Search title, author, tag', value: filter.q, oninput: e => { filter.q = e.target.value; draw(); } });
+  app.replaceChildren(el('h1', {}, 'Shelf'),
+    el('div', { className: 'row' },
+      btn('Import file', () => picker.click(), 'primary'), btn('Paste story', pasteStory),
+      btn(filter.tags.size ? `Filter (${filter.tags.size})` : 'Filter', () => filterSheet(books)), btn('Back up', backup)),
+    picker, search, list);
+  draw();
+}
+
+function filterSheet(books) {
+  const sections = KINDS.map(([kind, label]) => {
+    const names = [...new Set(books.flatMap(b => b.tags[kind]))].sort();
+    if (!names.length) return null;
+    return [el('h2', {}, label), el('div', { className: 'row' }, names.map(n => {
+      const key = kind + '|' + n;
+      return btn(n, () => {
+        const mode = filter.tags.get(key);
+        if (!mode) filter.tags.set(key, 'on'); else if (mode === 'on') filter.tags.set(key, 'off'); else filter.tags.delete(key);
+        filterSheet(books); showLibrary();
+      }, 'tag ' + (filter.tags.get(key) || ''));
+    }))];
+  }).filter(Boolean);
+  openSheet(el('p', { className: 'muted' }, 'Tap once to include, twice to exclude, three times to clear.'),
+    sections.length ? sections.flat() : el('p', {}, 'No tags yet.'),
+    btn('Clear all', () => { filter.tags.clear(); filterSheet(books); showLibrary(); }));
+}
+
+function pasteStory() {
+  const title = el('input', { placeholder: 'Title' }), author = el('input', { placeholder: 'Author (optional)' });
+  const body = el('textarea', { rows: 10, placeholder: 'Paste the story here. Start a line with ## to begin a new chapter.' });
+  openSheet(el('h2', {}, 'Paste story'), title, author, body, btn('Save', async () => {
+    if (!body.value.trim()) return;
+    const name = title.value.trim() || 'Untitled';
+    const chapters = body.value.split(/^(?=##\s)/m).filter(s => s.trim()).map(part => {
+      const m = part.match(/^##\s+(.*)\n?/);
+      return { title: m ? m[1].trim() : name, html: textToHTML(m ? part.slice(m[0].length) : part) };
+    });
+    const id = await saveBook({ title: name, author: author.value.trim(), summary: '', tags: emptyTags(), chapters });
+    sheet.close(); showBook(id);
+  }, 'primary'));
+}
+
+/* ---------- book page ---------- */
+async function showBook(id) {
+  window.onscroll = null;
+  const [b, content, place, notes] = [await get('books', id), await get('content', id), await get('places', id), await all('notes')];
+  const mine = notes.filter(n => n.bookId === id).sort((x, y) => x.ch - y.ch || x.para - y.para);
+  app.replaceChildren(
+    el('div', { className: 'row' }, btn('‹ Library', showLibrary)),
+    el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
+    el('p', {}, b.summary),
+    el('div', { className: 'row' },
+      btn(place ? 'Continue reading' : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
+      btn('Edit tags', () => editTags(b)),
+      btn('Save a copy', () => shareFile(b.title.replace(/[^\p{L}\p{N} _-]/gu, '') + '.html',
+        `<!DOCTYPE html><meta charset="utf-8"><title>${esc(b.title)}</title><h1>${esc(b.title)}</h1>` +
+        content.chapters.map(c => `<h2>${esc(c.title)}</h2>${c.html}`).join(''), 'text/html'))),
+    ...KINDS.filter(([k]) => b.tags[k].length).map(([k, label]) =>
+      el('p', {}, el('strong', {}, label + ': '), b.tags[k].join(', '))),
+    el('h2', {}, 'Chapters'),
+    ...content.chapters.map((c, i) => el('div', { className: 'card', onclick: () => showReader(id, i, 0) }, c.title)),
+    el('h2', {}, 'Bookmarks and comments'),
+    ...(mine.length ? mine.map(n => el('div', { className: 'card' },
+      el('div', { onclick: () => showReader(id, n.ch, n.para) },
+        el('div', { className: 'muted' }, content.chapters[n.ch].title + ' · “' + n.snippet + '”'),
+        el('div', {}, n.text || 'Bookmark')),
+      btn('Remove', async () => { await del('notes', n.id); showBook(id); }, 'tag'))) : [el('p', { className: 'muted' }, 'Tap a paragraph while reading to add one.')]),
+    el('div', { className: 'row' }, btn('Delete book', async () => {
+      if (!confirm(`Delete "${b.title}" and its bookmarks and comments?`)) return;
+      for (const n of mine) await del('notes', n.id);
+      for (const s of ['books', 'content', 'places']) await del(s, id);
+      showLibrary();
+    })));
+  scrollTo(0, 0);
+}
+
+function editTags(b) {
+  const fields = KINDS.map(([k]) => el('input', { value: b.tags[k].join(', ') }));
+  openSheet(el('h2', {}, 'Edit tags'), el('p', { className: 'muted' }, 'Separate tags with commas.'),
+    KINDS.map(([, label], i) => el('label', {}, label, fields[i])),
+    btn('Save', async () => {
+      KINDS.forEach(([k], i) => { b.tags[k] = [...new Set(fields[i].value.split(',').map(s => s.trim()).filter(Boolean))]; });
+      await put('books', b); sheet.close(); showBook(b.id);
+    }, 'primary'));
+}
+
+/* ---------- reader ---------- */
+async function showReader(id, ch, para) {
+  window.onscroll = null;
+  const content = await get('content', id);
+  const notes = (await all('notes')).filter(n => n.bookId === id && n.ch === ch);
+  const body = el('article', { id: 'text' });
+  body.innerHTML = content.chapters[ch].html;
+  // Text that is not wrapped in a block still needs to be tappable.
+  if (!body.querySelector(BLOCKS)) body.innerHTML = '<p>' + body.innerHTML + '</p>';
+  const blocks = [...body.querySelectorAll(BLOCKS)];
+  notes.forEach(n => blocks[n.para]?.classList.add('marked'));
+  body.onclick = e => {
+    if (e.target.closest('a')) return;
+    const block = e.target.closest(BLOCKS);
+    const i = blocks.indexOf(block);
+    if (i < 0) return;
+    const comment = el('textarea', { rows: 4, placeholder: 'Comment (leave empty for a plain bookmark)' });
+    openSheet(el('p', { className: 'muted' }, '“' + text(block).slice(0, 80) + '”'), comment, btn('Save', async () => {
+      await put('notes', { id: uid(), bookId: id, ch, para: i, text: comment.value.trim(), snippet: text(block).slice(0, 80) });
+      block.classList.add('marked'); sheet.close();
+    }, 'primary'));
+  };
+  const size = d => {
+    const next = Math.min(28, Math.max(14, Number(localStorage.getItem('size') || 18) + d));
+    localStorage.setItem('size', next);
+    document.documentElement.style.setProperty('--size', next + 'px');
+  };
+  size(0);
+  const nav = () => el('div', { className: 'row' },
+    ch > 0 && btn('‹ Previous', () => showReader(id, ch - 1, 0)),
+    ch < content.chapters.length - 1 && btn('Next ›', () => showReader(id, ch + 1, 0), 'primary'));
+  const bar = el('div', { className: 'bar' }, el('div', { className: 'row' },
+    btn('‹ Book', () => showBook(id)), btn('A−', () => size(-2)), btn('A+', () => size(2)),
+    el('span', { className: 'muted' }, `${ch + 1} / ${content.chapters.length}`)));
+  app.replaceChildren(bar, el('h2', {}, content.chapters[ch].title), body, nav());
+
+  if (para > 0 && blocks[para]) scrollTo(0, blocks[para].getBoundingClientRect().top + scrollY - bar.offsetHeight - 4);
+  else scrollTo(0, 0);
+  const remember = () => {
+    const top = bar.getBoundingClientRect().bottom;
+    const i = blocks.findIndex(x => x.getBoundingClientRect().bottom > top + 8);
+    put('places', { id, ch, para: Math.max(0, i) });
+  };
+  put('places', { id, ch, para });
+  let timer;
+  window.onscroll = () => { clearTimeout(timer); timer = setTimeout(remember, 250); };
+}
+
+openDB().then(d => { db = d; return showLibrary(); })
+  .catch(e => { app.textContent = 'Shelf could not open its storage: ' + e.message; });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
