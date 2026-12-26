@@ -7,6 +7,13 @@ const BLOCKS = 'p,h1,h2,h3,h4,h5,h6,li,pre,hr';
 const filter = { q: '', source: 'all', tags: new Map() }; // tags: key -> 'on' (include) or 'off' (exclude)
 const SORTS = { added: 'Recently added', title: 'Title', author: 'Author', words: 'Word count', series: 'Series', chapters: 'Chapters' };
 const sourceOf = b => b.source || (b.tags.rating.length || b.tags.warning.length ? 'ao3' : 'other'); // older imports have no source saved
+const STATUS = { unread: '○ Unread', reading: '◐ Reading', finished: '✓ Finished' };
+// Books saved before markers existed count as being read if they have a saved place.
+const statusOf = (b, place) => b.status || (place ? 'reading' : 'unread');
+async function setStatus(id, status) {
+  const b = await get('books', id);
+  if (b && b.status !== status) await put('books', { ...b, status });
+}
 const seriesText = b => (b.series || []).map(s => (s.part ? `Part ${s.part} of ` : '') + s.name).join(', ');
 function sortBooks(books, key, reverse) {
   const abc = (a, b) => a.localeCompare(b, undefined, { numeric: true });
@@ -291,10 +298,11 @@ function bookCard(b, places, from) {
     showBook(b.id);
   } },
     el('h2', {}, b.title),
+    el('span', { className: 'status ' + statusOf(b, places.get(b.id)) }, STATUS[statusOf(b, places.get(b.id))]),
     el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words'].filter(Boolean).join(' · ')),
     el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')),
     b.series?.length > 0 && el('div', { className: 'muted' }, seriesText(b)),
-    places.has(b.id) && el('div', {}, `Last opened: chapter ${places.get(b.id).ch + 1} of ${b.count}`));
+    places.has(b.id) && statusOf(b, places.get(b.id)) !== 'unread' && el('div', {}, `Last opened: chapter ${places.get(b.id).ch + 1} of ${b.count}`));
 }
 const tabs = active => el('div', { className: 'tabs' },
   btn('Library', showLibrary, active === 'library' ? 'on' : ''),
@@ -406,6 +414,8 @@ async function showBook(id) {
   app.replaceChildren(
     el('div', { className: 'row' }, btn('‹ ' + back.label, back.go)),
     el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
+    el('div', { className: 'row' }, Object.entries(STATUS).map(([value, label]) =>
+      btn(label, async () => { await setStatus(id, value); showBook(id); }, statusOf(b, place) === value ? 'tag on' : 'tag'))),
     el('p', {}, b.summary),
     el('div', { className: 'row' },
       btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
@@ -569,7 +579,14 @@ async function showReader(id, ch, para) {
 
   if (para > 0 && blocks[para]) scrollTo(0, blocks[para].getBoundingClientRect().top + scrollY - bar.offsetHeight - 4);
   else scrollTo(0, 0);
+  const checkEnd = () => {
+    if (ch === content.chapters.length - 1 && body.getBoundingClientRect().bottom <= innerHeight + 10) setStatus(id, 'finished');
+  };
+  const book = await get('books', id);
+  if (book.status !== 'finished') await setStatus(id, 'reading');
+  checkEnd();
   const remember = () => {
+    checkEnd();
     const top = bar.getBoundingClientRect().bottom;
     const i = blocks.findIndex(x => x.getBoundingClientRect().bottom > top + 8);
     put('places', { id, ch, para: Math.max(0, i) });
