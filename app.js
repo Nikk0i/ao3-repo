@@ -31,6 +31,8 @@ const get = (s, id) => tx(s, 'readonly', o => o.get(id));
 const all = s => tx(s, 'readonly', o => o.getAll());
 const put = (s, v) => tx(s, 'readwrite', o => o.put(v));
 const del = (s, id) => tx(s, 'readwrite', o => o.delete(id));
+let saveTimer;
+function stopTracking() { clearTimeout(saveTimer); window.onscroll = null; }
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 /* ---------- small DOM helper ---------- */
@@ -228,8 +230,9 @@ const bookTags = b => KINDS.flatMap(([k]) => b.tags[k].map(t => k + '|' + t));
 
 async function showLibrary() {
   history.replaceState(null, '', '#');
-  window.onscroll = null;
+  stopTracking();
   const books = (await all('books')).sort((a, b) => b.added - a.added);
+  const places = new Map((await all('places')).map(p => [p.id, p]));
   const list = el('div');
   const draw = () => {
     const q = filter.q.toLowerCase();
@@ -241,7 +244,8 @@ async function showLibrary() {
     list.replaceChildren(...shown.map(b => el('div', { className: 'card', onclick: () => showBook(b.id) },
       el('h2', {}, b.title),
       el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words'].filter(Boolean).join(' · ')),
-      el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')))));
+      el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')),
+      places.has(b.id) && el('div', {}, `Last opened: chapter ${places.get(b.id).ch + 1} of ${b.count}`))));
     if (!shown.length) list.append(el('p', { className: 'muted' }, books.length ? 'No books match.' : 'No books yet. Import a file or paste a story.'));
   };
   const picker = el('input', { type: 'file', multiple: true, hidden: true, onchange: e => importFiles([...e.target.files]) });
@@ -256,20 +260,34 @@ async function showLibrary() {
 
 function filterSheet(books) {
   const sections = KINDS.map(([kind, label]) => {
-    const names = [...new Set(books.flatMap(b => b.tags[kind]))].sort();
+    const names = [...new Set(books.flatMap(b => b.tags[kind]))].sort((a, b) => a.localeCompare(b));
     if (!names.length) return null;
-    return [el('h2', {}, label), el('div', { className: 'row' }, names.map(n => {
+    const buttons = names.map(n => {
       const key = kind + '|' + n;
-      return btn(n, () => {
+      const b = btn(n, () => {
         const mode = filter.tags.get(key);
         if (!mode) filter.tags.set(key, 'on'); else if (mode === 'on') filter.tags.set(key, 'off'); else filter.tags.delete(key);
-        filterSheet(books); showLibrary();
+        b.className = 'tag ' + (filter.tags.get(key) || '');
+        showLibrary();
       }, 'tag ' + (filter.tags.get(key) || ''));
-    }))];
+      return b;
+    });
+    return { box: el('section', {}, el('h2', {}, label), el('div', { className: 'row' }, buttons)), buttons };
   }).filter(Boolean);
+  const none = el('p', { className: 'muted', hidden: true }, 'No tags match.');
+  const search = el('input', { type: 'search', placeholder: 'Search tags', oninput: () => {
+    const q = search.value.trim().toLowerCase();
+    let any = false;
+    for (const { box, buttons } of sections) {
+      for (const b of buttons) b.hidden = !b.textContent.toLowerCase().includes(q);
+      box.hidden = buttons.every(b => b.hidden);
+      any = any || !box.hidden;
+    }
+    none.hidden = any;
+  } });
   openSheet(el('p', { className: 'muted' }, 'Tap once to include, twice to exclude, three times to clear.'),
-    sections.length ? sections.flat() : el('p', {}, 'No tags yet.'),
-    btn('Clear all', () => { filter.tags.clear(); filterSheet(books); showLibrary(); }));
+    sections.length ? [search, none, ...sections.map(x => x.box)] : el('p', {}, 'No tags yet.'),
+    btn('Clear all', () => { filter.tags.clear(); showLibrary(); filterSheet(books); }));
 }
 
 function pasteStory() {
@@ -289,7 +307,7 @@ function pasteStory() {
 
 /* ---------- book page ---------- */
 async function showBook(id) {
-  window.onscroll = null;
+  stopTracking();
   const [b, content, place, notes] = [await get('books', id), await get('content', id), await get('places', id), await all('notes')];
   const mine = notes.filter(n => n.bookId === id).sort((x, y) => x.ch - y.ch || x.para - y.para);
   app.replaceChildren(
@@ -297,7 +315,7 @@ async function showBook(id) {
     el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
     el('p', {}, b.summary),
     el('div', { className: 'row' },
-      btn(place ? 'Continue reading' : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
+      btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
       btn('Edit tags', () => editTags(b)),
       btn('Save a copy', () => shareFile(b.title.replace(/[^\p{L}\p{N} _-]/gu, '') + '.html',
         `<!DOCTYPE html><meta charset="utf-8"><title>${esc(b.title)}</title><h1>${esc(b.title)}</h1>` +
@@ -305,7 +323,11 @@ async function showBook(id) {
     ...KINDS.filter(([k]) => b.tags[k].length).map(([k, label]) =>
       el('p', {}, el('strong', {}, label + ': '), b.tags[k].join(', '))),
     el('h2', {}, 'Chapters'),
-    ...content.chapters.map((c, i) => el('div', { className: 'card', onclick: () => showReader(id, i, 0) }, c.title)),
+    ...content.chapters.map((c, i) => {
+      const last = place?.ch === i;
+      return el('div', { className: last ? 'card last' : 'card', onclick: () => showReader(id, i, last ? place.para : 0) },
+        c.title, last && el('div', { className: 'muted' }, 'Last opened'));
+    }),
     el('h2', {}, 'Bookmarks and comments'),
     ...(mine.length ? mine.map(n => el('div', { className: 'card' },
       el('div', { onclick: () => showReader(id, n.ch, n.para) },
@@ -333,7 +355,7 @@ function editTags(b) {
 
 /* ---------- reader ---------- */
 async function showReader(id, ch, para) {
-  window.onscroll = null;
+  stopTracking();
   const content = await get('content', id);
   const notes = (await all('notes')).filter(n => n.bookId === id && n.ch === ch);
   const body = el('article', { id: 'text' });
@@ -375,8 +397,7 @@ async function showReader(id, ch, para) {
     put('places', { id, ch, para: Math.max(0, i) });
   };
   put('places', { id, ch, para });
-  let timer;
-  window.onscroll = () => { clearTimeout(timer); timer = setTimeout(remember, 250); };
+  window.onscroll = () => { clearTimeout(saveTimer); saveTimer = setTimeout(remember, 250); };
 }
 
 openDB().then(d => { db = d; return showLibrary(); })
