@@ -244,7 +244,7 @@ function findExisting(shelf, book, words) {
   const low = v => v.toLowerCase();
   return shelf.find(o => book.url && o.url === book.url) ||
     shelf.find(o => !(book.url && o.url) && low(o.title) === low(book.title) && low(o.author) === low(book.author) &&
-      (book.author || o.words === words));
+      (book.author || (o.srcWords ?? o.words) === words));
 }
 
 // With a "shelf" list, a book that's already there is updated or skipped instead of copied.
@@ -258,15 +258,19 @@ async function saveBook(book, shelf) {
     if (!next.series?.length && meta.series?.length) next.series = meta.series;
     next.source ??= meta.source;
     // An older download (fewer chapters, or less text) never overwrites a newer one.
-    const newer = chapters.length > old.count || (chapters.length === old.count && words > old.words);
-    if (newer || (chapters.length === old.count && words === old.words)) next.complete = meta.complete ?? old.complete;
+    const srcCount = old.srcCount ?? old.count, srcWords = old.srcWords ?? old.words;
+    const newer = chapters.length > srcCount || (chapters.length === srcCount && words > srcWords);
+    if (newer || (chapters.length === srcCount && words === srcWords)) next.complete = meta.complete ?? old.complete;
     else next.complete ??= meta.complete;
     if (newer) {
-      Object.assign(next, { words, count: chapters.length, summary: meta.summary || old.summary });
+      const gone = new Set(old.removed);
+      const kept = chapters.filter(c => !gone.has(fingerprint(c.html)));
+      Object.assign(next, { srcCount: chapters.length, srcWords: words, count: kept.length, words: countWords({ chapters: kept }),
+        summary: old.summaryEdited ? old.summary : meta.summary || old.summary });
       if (meta.series?.length) next.series = meta.series;
       next.tags = Object.fromEntries(KINDS.map(([k]) => [k, [...new Set([...old.tags[k], ...meta.tags[k]])]]));
-      if (chapters.length > old.count && old.status === 'finished') next.status = 'reading';
-      await put('content', { id: old.id, chapters });
+      if (chapters.length > srcCount && old.status === 'finished') next.status = 'reading';
+      await put('content', { id: old.id, chapters: kept });
     }
     await put('books', next);
     shelf[shelf.indexOf(old)] = next;
@@ -480,7 +484,8 @@ async function showBook(id) {
   stopTracking();
   const [b, content, place, notes] = [await get('books', id), await get('content', id), await get('places', id), await all('notes')];
   const mine = notes.filter(n => n.bookId === id).sort((x, y) => x.ch - y.ch || x.para - y.para);
-  app.replaceChildren(
+  // replaceChildren prints "false" for a skipped item, so those are filtered out.
+  app.replaceChildren(...[
     el('div', { className: 'row' }, btn('‹ ' + back.label, back.go)),
     el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
     el('div', { className: 'row' }, Object.entries(STATUS).map(([value, label]) =>
@@ -493,17 +498,26 @@ async function showBook(id) {
       star.ariaLabel = n + (n === 1 ? ' star' : ' stars');
       return star;
     })),
-    el('p', {}, b.summary),
+    b.summary ? el('p', { className: 'summary' }, b.summary) : null,
     el('div', { className: 'row' },
       btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
-      btn(b.pinned ? 'Unpin' : 'Pin to top', async () => { b.pinned = !b.pinned; await put('books', b); showBook(id); }),
       workURL(b.url) && el('a', { className: 'btn', href: workURL(b.url), target: '_blank', rel: 'noopener noreferrer' }, 'Open on AO3'),
-      btn('Search this story', () => searchSheet(id)),
+      btn('Search this story', () => searchSheet(id))),
+    el('details', { className: 'manage' }, el('summary', {}, 'Edit and manage'), el('div', { className: 'row' },
+      btn(b.pinned ? 'Unpin' : 'Pin to top', async () => { b.pinned = !b.pinned; await put('books', b); showBook(id); }),
       btn('Collections', () => chooseCollections(b)),
       btn('Edit details', () => editTags(b)),
+      btn('Delete chapters', () => chapterSheet(id)),
       btn('Save a copy', () => shareFile(b.title.replace(/[^\p{L}\p{N} _-]/gu, '') + '.html',
         `<!DOCTYPE html><meta charset="utf-8"><title>${esc(b.title)}</title><h1>${esc(b.title)}</h1>` +
-        content.chapters.map(c => `<h2>${esc(c.title)}</h2>${c.html}`).join(''), 'text/html'))),
+        content.chapters.map(c => `<h2>${esc(c.title)}</h2>${c.html}`).join(''), 'text/html')),
+      btn('Delete book', async () => {
+        if (!confirm(`Delete "${b.title}" and its bookmarks and comments?`)) return;
+        for (const n of mine) await del('notes', n.id);
+        for (const s of ['books', 'content', 'places']) await del(s, id);
+        for (const c of await all('collections')) if (c.books.includes(id)) await put('collections', { ...c, books: c.books.filter(x => x !== id) });
+        back.go();
+      }))),
     el('label', {}, 'Private note', el('textarea', { rows: 3, value: b.note || '', placeholder: 'Only you can see this',
       oninput: e => { b.note = e.target.value; put('books', b); } })),
     b.series?.length > 0 && el('p', {}, el('strong', {}, 'Series: '), seriesText(b)),
@@ -520,14 +534,8 @@ async function showBook(id) {
       el('div', { onclick: () => showReader(id, n.ch, n.para) },
         el('div', { className: 'muted' }, content.chapters[n.ch].title + ' · “' + n.snippet + '”'),
         el('div', {}, n.text || 'Bookmark')),
-      btn('Remove', async () => { await del('notes', n.id); showBook(id); }, 'tag'))) : [el('p', { className: 'muted' }, 'Tap a paragraph while reading to add one.')]),
-    el('div', { className: 'row' }, btn('Delete book', async () => {
-      if (!confirm(`Delete "${b.title}" and its bookmarks and comments?`)) return;
-      for (const n of mine) await del('notes', n.id);
-      for (const s of ['books', 'content', 'places']) await del(s, id);
-      for (const c of await all('collections')) if (c.books.includes(id)) await put('collections', { ...c, books: c.books.filter(x => x !== id) });
-      back.go();
-    })));
+      btn('Remove', async () => { await del('notes', n.id); showBook(id); }, 'tag'))) : [el('p', { className: 'muted' }, 'Tap a paragraph while reading to add one.')])
+  ].filter(Boolean));
   scrollTo(0, 0);
 }
 
@@ -538,7 +546,8 @@ function editTags(b) {
   const link = el('input', { type: 'url', value: b.url || '', placeholder: 'https://archiveofourown.org/works/…' });
   const done = el('select', {}, [['', 'Unknown'], ['yes', 'Complete'], ['no', 'In progress']].map(([value, label]) => el('option', { value }, label)));
   done.value = b.complete === true ? 'yes' : b.complete === false ? 'no' : '';
-  openSheet(el('h2', {}, 'Edit details'), el('label', {}, 'AO3 link', link), el('label', {}, 'Completion', done), el('label', {}, 'Series', series), el('label', {}, 'Part number', part),
+  const summary = el('textarea', { rows: 5, value: b.summary || '' });
+  openSheet(el('h2', {}, 'Edit details'), el('label', {}, 'Description', summary), el('label', {}, 'AO3 link', link), el('label', {}, 'Completion', done), el('label', {}, 'Series', series), el('label', {}, 'Part number', part),
     el('p', { className: 'muted' }, 'Separate tags with commas.'),
     KINDS.map(([, label], i) => el('label', {}, label, fields[i])),
     btn('Save', async () => {
@@ -547,9 +556,52 @@ function editTags(b) {
       b.series = [...first, ...(b.series || []).slice(1)];
       if (link.value.trim() && !workURL(link.value)) { alert('That is not a link to an AO3 work.'); return; }
       b.url = workURL(link.value);
+      if (summary.value.trim() !== (b.summary || '')) { b.summary = summary.value.trim(); b.summaryEdited = true; }
       b.complete = done.value ? done.value === 'yes' : null;
       await put('books', b); sheet.close(); showBook(b.id);
     }, 'primary'));
+}
+
+/* ---------- delete chapters ---------- */
+// A short stand-in for a chapter's text, so a deleted chapter stays deleted when the fic is updated.
+function fingerprint(html) {
+  const t = text(new DOMParser().parseFromString(html, 'text/html').body);
+  let h = 0;
+  for (let i = 0; i < t.length; i++) h = (Math.imul(h, 31) + t.charCodeAt(i)) | 0;
+  return t.length + ':' + h;
+}
+async function deleteChapter(id, i) {
+  const b = await get('books', id), content = await get('content', id);
+  b.srcCount ??= b.count; b.srcWords ??= b.words; // size of the file as imported
+  const [gone] = content.chapters.splice(i, 1);
+  b.removed = [...(b.removed || []), fingerprint(gone.html)];
+  b.count = content.chapters.length;
+  b.words = countWords(content);
+  await put('content', content);
+  await put('books', b);
+  // Later chapters move up one, so bookmarks and your place move with them.
+  for (const n of await all('notes')) {
+    if (n.bookId !== id || n.ch < i) continue;
+    if (n.ch === i) await del('notes', n.id); else await put('notes', { ...n, ch: n.ch - 1 });
+  }
+  const place = await get('places', id);
+  if (place && place.ch > i) await put('places', { ...place, ch: place.ch - 1 });
+  else if (place && place.ch === i) await put('places', { id, ch: Math.min(i, b.count - 1), para: 0 });
+}
+async function chapterSheet(id) {
+  const { chapters } = await get('content', id);
+  openSheet(el('h2', {}, 'Delete chapters'),
+    el('p', { className: 'muted' }, chapters.length > 1 ? 'Deleting a chapter also removes its bookmarks and comments.' : 'A story needs at least one chapter.'),
+    chapters.map((c, i) => {
+      const d = text(new DOMParser().parseFromString(c.html, 'text/html').body);
+      return el('div', { className: 'card' }, el('div', {}, c.title), el('div', { className: 'muted' }, d.slice(0, 80)),
+        chapters.length > 1 && btn('Delete', async () => {
+          if (!confirm(`Delete "${c.title}"? This can't be undone.`)) return;
+          await deleteChapter(id, i);
+          await showBook(id);
+          chapterSheet(id);
+        }, 'tag'));
+    }));
 }
 
 /* ---------- collections ---------- */

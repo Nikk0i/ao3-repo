@@ -46,3 +46,8 @@ a.btn{text-decoration:none}
 .rate{gap:0}.star{border:0;background:none;font-size:1.7rem;color:var(--accent);min-width:44px;justify-content:center}
 .status.dropped{opacity:.65;text-decoration:line-through}
 #text .hit{background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.summary{white-space:pre-line}
+.manage{margin:8px 0;border:1px solid var(--line);border-radius:10px;background:var(--card);padding:0 12px}
+.manage>summary{min-height:44px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;list-style:none}
+.manage>summary::-webkit-details-marker{display:none}
+.manage>summary::after{content:'▾'}.manage[open]>summary::after{content:'▴'}
