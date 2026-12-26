@@ -735,19 +735,25 @@ function choice(options, current, onPick) {
 const FILTER_TABS = [['filters', 'Filters'], ['fandom', 'Fandom'], ['relationship', 'Ships'], ['character', 'People'], ['freeform', 'Tags']];
 let filterTab = 'filters';
 
-// Every tag of one kind. Long AO3 names are shortened, unless two would then look the same.
-function tagList(books, kind) {
+// Every tag of one kind, the most used first. Long AO3 names are shortened, unless two would
+// then look the same. Counts come from `pool`; tags it lacks are left out unless already picked.
+function tagList(books, kind, pool = books) {
+  let tags;
   if (kind === 'fandom') { // one button however it was written; searching finds any spelling
     const found = new Map();
     for (const n of books.flatMap(b => b.tags.fandom)) found.set(fandomName(n), (found.get(fandomName(n)) || '') + ' ' + n);
-    return [...found].map(([label, name]) => ({ key: 'fandom|' + label, name, label })).sort((a, b) => a.label.localeCompare(b.label));
+    tags = [...found].map(([label, name]) => ({ key: 'fandom|' + label, name, label }));
+  } else {
+    const short = { relationship: shortShip, character: shortName }[kind] || (n => n);
+    const names = [...new Set(books.flatMap(b => b.tags[kind]))];
+    const uses = new Map();
+    for (const n of names) uses.set(short(n), (uses.get(short(n)) || 0) + 1);
+    tags = names.map(name => ({ key: kind + '|' + name, name, label: uses.get(short(name)) > 1 ? name : short(name) }));
   }
-  const short = { relationship: shortShip, character: shortName }[kind] || (n => n);
-  const names = [...new Set(books.flatMap(b => b.tags[kind]))];
-  const uses = new Map();
-  for (const n of names) uses.set(short(n), (uses.get(short(n)) || 0) + 1);
-  return names.map(name => ({ key: kind + '|' + name, name, label: uses.get(short(name)) > 1 ? name : short(name) }))
-    .sort((a, b) => a.label.localeCompare(b.label));
+  const counts = new Map();
+  for (const b of pool) for (const key of new Set(bookTags(b))) counts.set(key, (counts.get(key) || 0) + 1);
+  return tags.filter(t => counts.has(t.key) || filter.tags.has(t.key))
+    .sort((a, b) => (counts.get(b.key) || 0) - (counts.get(a.key) || 0) || a.label.localeCompare(b.label));
 }
 
 // In the tidy layout this also holds sorting, search inside stories and backup.
@@ -786,7 +792,12 @@ function filterSheet(books, places, tidy) {
     const count = books.filter(b => matches(b, places)).length;
     show.textContent = `Show ${count} ${count === 1 ? 'story' : 'stories'}`;
   };
-  const changed = () => { paint(); showLibrary(); };
+  const changed = () => {
+    // Removing a fandom from another tab (or Clear all) changes what that tab should list.
+    if (['relationship', 'character', 'freeform'].includes(filterTab) && String(fandomPicks()) !== shownFor) open();
+    else paint();
+    showLibrary();
+  };
 
   // A button that shows, and changes, one choice.
   const chip = (label, isOn, toggle, cls = 'pill') => {
@@ -836,9 +847,19 @@ function filterSheet(books, places, tidy) {
     }),
     tidy && el('div', { className: 'tools' }, btn('Search inside stories', () => searchSheet()), btn('Back up', backup)),
   ];
+  const fandomPicks = () => [...filter.tags].filter(([key]) => key.startsWith('fandom|'));
+  let shownFor = ''; // the fandom picks the open list was built for
   const tagsOf = (kind, title) => {
-    const tags = tagList(books, kind);
-    if (!tags.length) return [el('p', { className: 'muted' }, 'No tags yet.')];
+    const picks = kind === 'fandom' ? [] : fandomPicks();
+    const pool = picks.length ? books.filter(b => {
+      const has = bookTags(b);
+      return picks.every(([key, mode]) => has.includes(key) === (mode === 'on'));
+    }) : books;
+    const names = mode => picks.filter(p => p[1] === mode).map(p => p[0].slice('fandom|'.length)).join(' and ');
+    const note = picks.length > 0 && el('p', { className: 'muted' }, 'Showing ' + title.toLowerCase() + ' from ' +
+      (names('on') ? names('on') + ' stories' : 'all stories') + (names('off') ? ', without ' + names('off') : '') + '.');
+    const tags = tagList(books, kind, pool);
+    if (!tags.length) return [note, el('p', { className: 'muted' }, picks.length ? 'None for this fandom.' : 'No tags yet.')];
     const chips = tags.map(tagChip);
     const none = el('p', { className: 'muted', hidden: true }, 'No matches.');
     const hint = 'Search ' + title.toLowerCase();
@@ -847,13 +868,14 @@ function filterSheet(books, places, tidy) {
       chips.forEach((b, i) => { b.hidden = !(tags[i].label + ' ' + tags[i].name).toLowerCase().includes(q); });
       none.hidden = chips.some(b => !b.hidden);
     } });
-    return [search, el('div', { className: 'muted' }, 'Tap once to include, twice to exclude, again to clear.'), wrap(chips), none];
+    return [note, search, el('div', { className: 'muted' }, 'Tap once to include, twice to exclude, again to clear.'), wrap(chips), none];
   };
   const open = () => {
     painters = [];
     const [key, title] = FILTER_TABS.find(t => t[0] === filterTab);
     body.replaceChildren(...(key === 'filters' ? basics() : tagsOf(key, title)).filter(Boolean));
     body.scrollTop = 0;
+    shownFor = String(fandomPicks());
     paint();
   };
   nav.append(...FILTER_TABS.map(([key, title]) => btn([el('span', {}, title), el('small', {})], () => { filterTab = key; open(); })));
