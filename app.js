@@ -429,6 +429,55 @@ const bookTags = b => KINDS.flatMap(([k]) => b.tags[k].map(t => k + '|' + t));
 let addOpen = false;
 let back = { label: 'Library', go: () => showLibrary() }; // where the book page returns to
 
+const mainFirst = b => [...b.tags.character].sort((x, y) => (b.main || []).includes(y) - (b.main || []).includes(x));
+const tagRow = (label, kind, items) => items.length ? el('div', { className: 'tagrow ' + kind }, el('span', { className: 'taglabel' }, label), items) : null;
+const chip = (name, main) => el('span', { className: main ? 'chip main' : 'chip' }, main ? '★ ' + name : name);
+
+// A short version for library cards: a few of each kind, then "+N".
+function cardTags(b) {
+  const some = (names, max) => [...names.slice(0, max).map(n => chip(n)), names.length > max ? el('span', { className: 'chip more' }, '+' + (names.length - max)) : null].filter(Boolean);
+  const people = mainFirst(b), mains = people.filter(n => (b.main || []).includes(n));
+  const max = Math.max(3, mains.length); // every main character always shows
+  return el('div', {},
+    tagRow('Fandom', 'fandom', some(b.tags.fandom, 2)),
+    tagRow('Series', 'series', (b.series || []).map(x => chip((x.part ? `Part ${x.part} of ` : '') + x.name))),
+    tagRow('Relationships', 'ship', some(b.tags.relationship, 3)),
+    tagRow('Characters', 'char', [...people.slice(0, max).map(n => chip(n, mains.includes(n))),
+      people.length > max ? el('span', { className: 'chip more' }, '+' + (people.length - max)) : null].filter(Boolean)),
+    tagRow('Other', 'other', some(b.tags.freeform, 4)));
+}
+
+// Every tag, for the story page. Tapping a character marks or unmarks them as a main character.
+function storyTags(b) {
+  const people = mainFirst(b).map(name => {
+    const button = btn('', async () => {
+      const on = !(b.main || []).includes(name);
+      b.main = on ? [...(b.main || []), name] : b.main.filter(n => n !== name);
+      paint();
+      await put('books', b);
+    }, 'chip');
+    const paint = () => {
+      const on = (b.main || []).includes(name);
+      button.className = on ? 'chip main' : 'chip';
+      button.textContent = on ? '★ ' + name : name;
+      button.ariaPressed = String(on);
+    };
+    paint();
+    return button;
+  });
+  const chips = names => names.map(n => chip(n));
+  return el('div', { className: 'storytags' },
+    tagRow('Fandom', 'fandom', chips(b.tags.fandom)),
+    tagRow('Series', 'series', (b.series || []).map(x => chip((x.part ? `Part ${x.part} of ` : '') + x.name))),
+    tagRow('Relationships', 'ship', chips(b.tags.relationship)),
+    tagRow('Characters', 'char', people),
+    people.length ? el('div', { className: 'muted' }, 'Tap a character to mark them as a main character.') : null,
+    tagRow('Other tags', 'other', chips(b.tags.freeform)),
+    tagRow('Rating', 'plain', chips(b.tags.rating)),
+    tagRow('Warnings', 'plain', chips(b.tags.warning)),
+    tagRow('Category', 'plain', chips(b.tags.category)));
+}
+
 function bookCard(b, places, from) {
   return el('div', { className: 'card', onclick: () => {
     back = { label: from === showLibrary ? 'Library' : 'Collection', go: from };
@@ -439,8 +488,7 @@ function bookCard(b, places, from) {
     el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words', b.complete === true ? 'Complete' : b.complete === false ? 'In progress' : '']
       .filter(Boolean).join(' · ')),
     b.stars > 0 && el('div', { className: 'stars' }, stars(b.stars)),
-    el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')),
-    b.series?.length > 0 && el('div', { className: 'muted' }, seriesText(b)),
+    cardTags(b),
     places.has(b.id) && statusOf(b, places.get(b.id)) !== 'unread' && el('div', {}, `Last opened: chapter ${places.get(b.id).ch + 1} of ${b.count}`));
 }
 const tabs = active => el('div', { className: 'tabs' },
@@ -485,7 +533,8 @@ async function showLibrary() {
     btn('Import file', () => picker.click(), 'primary'), btn('Import folder', () => folder.click()), btn('Paste story', pasteStory));
   const plus = btn('+', () => { adding.hidden = !adding.hidden; addOpen = !adding.hidden; plus.ariaExpanded = String(addOpen); }, 'plus');
   plus.ariaLabel = 'Add stories';
-  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf'), plus), adding, tabs('library'),
+  // The add buttons open below the tabs, so the header and tabs never move.
+  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf'), plus), tabs('library'), adding,
     el('div', { className: 'row' },
       btn(activeFilters() ? `Filter (${activeFilters()})` : 'Filter', () => filterSheet(books)), btn('Search inside', () => searchSheet()), btn('Back up', backup)),
     picker, folder, search, el('div', { className: 'row sort' }, sort, flip), list);
@@ -611,11 +660,9 @@ async function showBook(id) {
         for (const c of await all('collections')) if (c.books.includes(id)) await put('collections', { ...c, books: c.books.filter(x => x !== id) });
         back.go();
       }))),
+    storyTags(b),
     el('label', {}, 'Private note', el('textarea', { rows: 3, value: b.note || '', placeholder: 'Only you can see this',
       oninput: e => { b.note = e.target.value; put('books', b); } })),
-    b.series?.length > 0 && el('p', {}, el('strong', {}, 'Series: '), seriesText(b)),
-    ...KINDS.filter(([k]) => b.tags[k].length).map(([k, label]) =>
-      el('p', {}, el('strong', {}, label + ': '), b.tags[k].join(', '))),
     el('h2', {}, 'Chapters'),
     ...content.chapters.map((c, i) => {
       const last = place?.ch === i;
