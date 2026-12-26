@@ -4,10 +4,27 @@ const sheet = document.getElementById('sheet');
 const KINDS = [['rating','Rating'],['warning','Archive Warning'],['category','Category'],['fandom','Fandom'],
   ['relationship','Relationship'],['character','Character'],['freeform','Additional Tags']];
 const BLOCKS = 'p,h1,h2,h3,h4,h5,h6,li,pre,hr';
-const filter = { q: '', source: 'all', tags: new Map() }; // tags: key -> 'on' (include) or 'off' (exclude)
+const filter = { q: '', source: 'all', status: new Set(), length: 'any', done: 'any', tags: new Map() }; // tags: key -> 'on' (include) or 'off' (exclude)
 const SORTS = { added: 'Recently added', title: 'Title', author: 'Author', words: 'Word count', series: 'Series', chapters: 'Chapters' };
 const sourceOf = b => b.source || (b.tags.rating.length || b.tags.warning.length ? 'ao3' : 'other'); // older imports have no source saved
-const STATUS = { unread: '○ Unread', reading: '◐ Reading', finished: '✓ Finished' };
+const STATUS = { unread: '○ Unread', reading: '◐ Reading', finished: '✓ Finished', dropped: '✕ Dropped' };
+const LENGTHS = { any: ['Any', 0, Infinity], xs: ['Under 5k', 0, 5000], s: ['5k–20k', 5000, 20000], m: ['20k–50k', 20000, 50000],
+  l: ['50k–100k', 50000, 100000], xl: ['100k+', 100000, Infinity] };
+const DONE = { any: 'Any', yes: 'Complete', no: 'In progress' };
+const stars = n => '★'.repeat(n) + '☆'.repeat(5 - n);
+// Only ever link to a work page on AO3.
+function workURL(href) {
+  const m = String(href || '').trim().match(/^(?:https?:\/\/)?(?:www\.)?archiveofourown\.org\/(?:collections\/[^/]+\/)?works\/(\d+)/i);
+  return m ? 'https://archiveofourown.org/works/' + m[1] : '';
+}
+const pref = (key, fallback) => localStorage.getItem(key) || fallback;
+function applyLook() {
+  const root = document.documentElement;
+  root.dataset.theme = pref('theme', 'auto');
+  root.style.setProperty('--size', pref('size', '18') + 'px');
+  root.style.setProperty('--leading', pref('leading', '1.7'));
+  root.style.setProperty('--font', pref('font', 'serif') === 'sans' ? '-apple-system,system-ui,sans-serif' : 'Georgia,serif');
+}
 // Books saved before markers existed count as being read if they have a saved place.
 const statusOf = (b, place) => b.status || (place ? 'reading' : 'unread');
 async function setStatus(id, status) {
@@ -114,11 +131,19 @@ function readAO3Meta(doc, book) {
         book.series.push({ name: text(a), part: part ? Number(part[1]) : null });
       }
     }
+    if (label === 'stat' && dd) {
+      const m = text(dd).match(/Chapters:\s*(\d+)\s*\/\s*(\d+|\?)/i);
+      if (m) book.complete = m[1] === m[2];
+    }
     if (!kind || !dd) continue;
     const links = [...dd.querySelectorAll('a')].map(text);
     const values = (links.length ? links : text(dd).split(',')).map(s => s.trim()).filter(Boolean);
     book.tags[kind[0]] = [...new Set([...book.tags[kind[0]], ...values])];
     found = true;
+  }
+  if (found && !book.url) {
+    const scope = doc.querySelector('#preface') || doc.body;
+    book.url = [...scope.querySelectorAll('a[href]')].map(a => workURL(a.getAttribute('href'))).find(Boolean) || '';
   }
   for (const p of doc.querySelectorAll('p')) {
     if (text(p) === 'Summary' && p.nextElementSibling?.tagName === 'BLOCKQUOTE') book.summary = text(p.nextElementSibling);
@@ -128,7 +153,7 @@ function readAO3Meta(doc, book) {
 
 function parseHTML(source, name) {
   const doc = new DOMParser().parseFromString(source, 'text/html');
-  const book = { title: name.replace(/\.[^.]+$/, ''), author: '', summary: '', series: [], tags: emptyTags(), chapters: [] };
+  const book = { title: name.replace(/\.[^.]+$/, ''), author: '', summary: '', url: '', complete: null, series: [], tags: emptyTags(), chapters: [] };
   const isAO3 = readAO3Meta(doc, book);
   book.source = isAO3 ? 'ao3' : 'other';
   const root = doc.querySelector('#chapters');
@@ -188,7 +213,7 @@ async function parseEPUB(buffer, name) {
   const opf = xml(await read(path));
   const base = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
   const dc = tag => [...opf.getElementsByTagNameNS('http://purl.org/dc/elements/1.1/', tag)].map(text).filter(Boolean);
-  const book = { title: dc('title')[0] || name.replace(/\.epub$/i, ''), author: dc('creator').join(', '), summary: '', series: [], tags: emptyTags(), chapters: [] };
+  const book = { title: dc('title')[0] || name.replace(/\.epub$/i, ''), author: dc('creator').join(', '), summary: '', url: '', complete: null, series: [], tags: emptyTags(), chapters: [] };
   const items = new Map([...opf.getElementsByTagName('item')].map(i => [i.getAttribute('id'), i.getAttribute('href')]));
   let isAO3 = false;
   for (const ref of opf.getElementsByTagName('itemref')) {
@@ -214,53 +239,69 @@ function countWords(book) {
   d.innerHTML = book.chapters.map(c => c.html.replace(/>/g, '> ')).join(' ');
   return (d.textContent.match(/\S+/g) || []).length;
 }
-// Two copies count as the same book when title, author and length all match.
-const bookKey = (b, words) => JSON.stringify([b.title.toLowerCase(), b.author.toLowerCase(), words]);
+// Same work: same AO3 link, or same title and author when a link is missing.
+function findExisting(shelf, book, words) {
+  const low = v => v.toLowerCase();
+  return shelf.find(o => book.url && o.url === book.url) ||
+    shelf.find(o => !(book.url && o.url) && low(o.title) === low(book.title) && low(o.author) === low(book.author) &&
+      (book.author || o.words === words));
+}
 
-// Returns the new id, or null if "known" shows the book is already on the shelf.
-async function saveBook(book, known) {
+// With a "shelf" list, a book that's already there is updated or skipped instead of copied.
+async function saveBook(book, shelf) {
   const words = countWords(book);
-  if (known) {
-    const key = bookKey(book, words);
-    if (known.has(key)) {
-      const old = known.get(key);
-      if (old && !old.series && book.series?.length) await put('books', { ...old, series: book.series, source: book.source });
-      return null;
+  const { chapters, ...meta } = book;
+  const old = shelf && findExisting(shelf, book, words);
+  if (old) {
+    const next = { ...old };
+    if (!next.url && meta.url) next.url = meta.url;
+    if (!next.series?.length && meta.series?.length) next.series = meta.series;
+    next.source ??= meta.source;
+    // An older download (fewer chapters, or less text) never overwrites a newer one.
+    const newer = chapters.length > old.count || (chapters.length === old.count && words > old.words);
+    if (newer || (chapters.length === old.count && words === old.words)) next.complete = meta.complete ?? old.complete;
+    else next.complete ??= meta.complete;
+    if (newer) {
+      Object.assign(next, { words, count: chapters.length, summary: meta.summary || old.summary });
+      if (meta.series?.length) next.series = meta.series;
+      next.tags = Object.fromEntries(KINDS.map(([k]) => [k, [...new Set([...old.tags[k], ...meta.tags[k]])]]));
+      if (chapters.length > old.count && old.status === 'finished') next.status = 'reading';
+      await put('content', { id: old.id, chapters });
     }
-    known.set(key, null);
+    await put('books', next);
+    shelf[shelf.indexOf(old)] = next;
+    return { id: old.id, result: newer ? 'updated' : 'skipped' };
   }
   const id = uid();
-  const { chapters, ...meta } = book;
+  const saved = { ...meta, id, words, count: chapters.length, added: Date.now() };
   await put('content', { id, chapters });
-  await put('books', { ...meta, id, words, count: chapters.length, added: Date.now() });
+  await put('books', saved);
+  shelf?.push(saved);
   navigator.storage?.persist?.();
-  return id;
+  return { id, result: 'added' };
 }
 
 async function importFiles(files, fromFolder) {
-  const failed = [];
-  let known, added = 0, skipped = 0;
-  if (fromFolder) {
-    // A folder can hold anything, so take only story files (backups go through "Import file").
-    files = files.filter(f => /\.(epub|html?|txt|md)$/i.test(f.name));
-    known = new Map((await all('books')).map(b => [bookKey(b, b.words), b]));
-  }
-  const save = async book => { if (await saveBook(book, known)) added++; else skipped++; };
+  const failed = [], n = { added: 0, updated: 0, skipped: 0 };
+  // A folder can hold anything, so take only story files (backups go through "Import file").
+  if (fromFolder) files = files.filter(f => /\.(epub|html?|txt|md)$/i.test(f.name));
+  let shelf;
+  const save = async book => { shelf ??= await all('books'); n[(await saveBook(book, shelf)).result]++; };
   for (const f of files) {
     try {
-      if (/\.json$/i.test(f.name)) await restore(JSON.parse(await f.text()));
+      if (/\.json$/i.test(f.name)) { await restore(JSON.parse(await f.text())); shelf = undefined; }
       else if (/\.epub$/i.test(f.name)) await save(await parseEPUB(await f.arrayBuffer(), f.name));
       else if (/\.html?$/i.test(f.name)) await save(parseHTML(await f.text(), f.name));
       else if (/\.(txt|md)$/i.test(f.name)) {
         const title = f.name.replace(/\.[^.]+$/, '');
-        await save({ title, author: '', summary: '', source: 'other', tags: emptyTags(), chapters: [{ title, html: textToHTML(await f.text()) }] });
+        await save({ title, author: '', summary: '', source: 'other', series: [], tags: emptyTags(), chapters: [{ title, html: textToHTML(await f.text()) }] });
       } else throw new Error('Use an EPUB, HTML, TXT or MD file (AO3 offers EPUB and HTML).');
     } catch (e) { failed.push(f.name + ': ' + e.message); }
   }
   await showLibrary();
   const errors = failed.length ? [el('h2', {}, 'Could not import'), ...failed.map(m => el('p', {}, m))] : [];
-  if (fromFolder) openSheet(el('h2', {}, 'Folder import'),
-    el('p', {}, files.length ? `Added ${added}. Skipped ${skipped} already on your shelf.` : 'No story files found in that folder.'), errors);
+  if (fromFolder || n.updated || n.skipped) openSheet(el('h2', {}, 'Import'),
+    el('p', {}, files.length ? `Added ${n.added}. Updated ${n.updated}. Skipped ${n.skipped} already on your shelf.` : 'No story files found in that folder.'), errors);
   else if (failed.length) openSheet(errors);
 }
 
@@ -299,7 +340,9 @@ function bookCard(b, places, from) {
   } },
     el('h2', {}, b.title),
     el('span', { className: 'status ' + statusOf(b, places.get(b.id)) }, STATUS[statusOf(b, places.get(b.id))]),
-    el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words'].filter(Boolean).join(' · ')),
+    el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words', b.complete === true ? 'Complete' : b.complete === false ? 'In progress' : '']
+      .filter(Boolean).join(' · ')),
+    b.stars > 0 && el('div', { className: 'stars' }, stars(b.stars)),
     el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')),
     b.series?.length > 0 && el('div', { className: 'muted' }, seriesText(b)),
     places.has(b.id) && statusOf(b, places.get(b.id)) !== 'unread' && el('div', {}, `Last opened: chapter ${places.get(b.id).ch + 1} of ${b.count}`));
@@ -318,9 +361,13 @@ async function showLibrary() {
     const q = filter.q.toLowerCase();
     const shown = books.filter(b => {
       if (filter.source !== 'all' && sourceOf(b) !== filter.source) return false;
+      if (filter.status.size && !filter.status.has(statusOf(b, places.get(b.id)))) return false;
+      const [, min, max] = LENGTHS[filter.length];
+      if (b.words < min || b.words >= max) return false;
+      if (filter.done !== 'any' && b.complete !== (filter.done === 'yes')) return false;
       const tags = bookTags(b);
       for (const [key, mode] of filter.tags) if (tags.includes(key) !== (mode === 'on')) return false;
-      return !q || [b.title, b.author, b.summary, seriesText(b), ...tags].join(' ').toLowerCase().includes(q);
+      return !q || [b.title, b.author, b.summary, seriesText(b), b.note || '', ...tags].join(' ').toLowerCase().includes(q);
     });
     const sorted = sortBooks(shown, sort.value, localStorage.getItem('reverse') === '1');
     const card = b => bookCard(b, places, showLibrary);
@@ -343,22 +390,41 @@ async function showLibrary() {
   plus.ariaLabel = 'Add stories';
   app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf'), plus), adding, tabs('library'),
     el('div', { className: 'row' },
-      btn(activeFilters() ? `Filter (${activeFilters()})` : 'Filter', () => filterSheet(books)), btn('Back up', backup)),
+      btn(activeFilters() ? `Filter (${activeFilters()})` : 'Filter', () => filterSheet(books)), btn('Search inside', () => searchSheet()), btn('Back up', backup)),
     picker, folder, search, el('div', { className: 'row sort' }, sort, flip), list);
   draw();
 }
 
-const activeFilters = () => filter.tags.size + (filter.source === 'all' ? 0 : 1);
-
-function filterSheet(books) {
-  const sources = [['all', 'All'], ['ao3', 'AO3'], ['other', 'Other uploads']].map(([value, label]) => {
+const activeFilters = () => filter.tags.size + filter.status.size +
+  [filter.source !== 'all', filter.length !== 'any', filter.done !== 'any'].filter(Boolean).length;
+// A row of buttons where exactly one is selected.
+function choice(options, current, onPick) {
+  const buttons = options.map(([value, label]) => {
     const b = btn(label, () => {
-      filter.source = value;
-      sources.forEach(x => x.classList.toggle('on', x === b));
-      showLibrary();
-    }, filter.source === value ? 'tag on' : 'tag');
+      buttons.forEach(x => x.classList.toggle('on', x === b));
+      onPick(value);
+    }, value === current ? 'tag on' : 'tag');
     return b;
   });
+  return el('div', { className: 'row' }, buttons);
+}
+
+function filterSheet(books) {
+  const statuses = Object.entries(STATUS).map(([value, label]) => {
+    const b = btn(label, () => {
+      if (!filter.status.delete(value)) filter.status.add(value);
+      b.classList.toggle('on', filter.status.has(value));
+      showLibrary();
+    }, filter.status.has(value) ? 'tag on' : 'tag');
+    return b;
+  });
+  const pick = key => value => { filter[key] = value; showLibrary(); };
+  const basics = [
+    el('h2', {}, 'Status'), el('div', { className: 'row' }, statuses),
+    el('h2', {}, 'Word count'), choice(Object.entries(LENGTHS).map(([k, v]) => [k, v[0]]), filter.length, pick('length')),
+    el('h2', {}, 'Completion'), choice(Object.entries(DONE), filter.done, pick('done')),
+    el('h2', {}, 'Source'), choice([['all', 'All'], ['ao3', 'AO3'], ['other', 'Other uploads']], filter.source, pick('source')),
+  ];
   const sections = KINDS.map(([kind, label]) => {
     const names = [...new Set(books.flatMap(b => b.tags[kind]))].sort((a, b) => a.localeCompare(b));
     if (!names.length) return null;
@@ -385,10 +451,13 @@ function filterSheet(books) {
     }
     none.hidden = any;
   } });
-  openSheet(el('p', { className: 'muted' }, 'Tap once to include, twice to exclude, three times to clear.'),
-    el('h2', {}, 'Source'), el('div', { className: 'row' }, sources),
+  openSheet(el('h2', {}, 'Filter'), basics,
+    el('h2', {}, 'Tags'), el('p', { className: 'muted' }, 'Tap once to include, twice to exclude, three times to clear.'),
     sections.length ? [search, none, ...sections.map(x => x.box)] : el('p', {}, 'No tags yet.'),
-    btn('Clear all', () => { filter.tags.clear(); filter.source = 'all'; showLibrary(); filterSheet(books); }));
+    btn('Clear all', () => {
+      filter.tags.clear(); filter.status.clear(); filter.source = 'all'; filter.length = filter.done = 'any';
+      showLibrary(); filterSheet(books);
+    }));
 }
 
 function pasteStory() {
@@ -401,7 +470,7 @@ function pasteStory() {
       const m = part.match(/^##\s+(.*)\n?/);
       return { title: m ? m[1].trim() : name, html: textToHTML(m ? part.slice(m[0].length) : part) };
     });
-    const id = await saveBook({ title: name, author: author.value.trim(), summary: '', source: 'other', tags: emptyTags(), chapters });
+    const { id } = await saveBook({ title: name, author: author.value.trim(), summary: '', source: 'other', series: [], tags: emptyTags(), chapters });
     sheet.close(); showBook(id);
   }, 'primary'));
 }
@@ -416,15 +485,27 @@ async function showBook(id) {
     el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
     el('div', { className: 'row' }, Object.entries(STATUS).map(([value, label]) =>
       btn(label, async () => { await setStatus(id, value); showBook(id); }, statusOf(b, place) === value ? 'tag on' : 'tag'))),
+    el('div', { className: 'row rate' }, [1, 2, 3, 4, 5].map(n => {
+      const star = btn(n <= (b.stars || 0) ? '★' : '☆', async () => {
+        b.stars = b.stars === n ? 0 : n; // tap the same star again to clear
+        await put('books', b); showBook(id);
+      }, 'star');
+      star.ariaLabel = n + (n === 1 ? ' star' : ' stars');
+      return star;
+    })),
     el('p', {}, b.summary),
     el('div', { className: 'row' },
       btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
       btn(b.pinned ? 'Unpin' : 'Pin to top', async () => { b.pinned = !b.pinned; await put('books', b); showBook(id); }),
+      workURL(b.url) && el('a', { className: 'btn', href: workURL(b.url), target: '_blank', rel: 'noopener noreferrer' }, 'Open on AO3'),
+      btn('Search this story', () => searchSheet(id)),
       btn('Collections', () => chooseCollections(b)),
       btn('Edit details', () => editTags(b)),
       btn('Save a copy', () => shareFile(b.title.replace(/[^\p{L}\p{N} _-]/gu, '') + '.html',
         `<!DOCTYPE html><meta charset="utf-8"><title>${esc(b.title)}</title><h1>${esc(b.title)}</h1>` +
         content.chapters.map(c => `<h2>${esc(c.title)}</h2>${c.html}`).join(''), 'text/html'))),
+    el('label', {}, 'Private note', el('textarea', { rows: 3, value: b.note || '', placeholder: 'Only you can see this',
+      oninput: e => { b.note = e.target.value; put('books', b); } })),
     b.series?.length > 0 && el('p', {}, el('strong', {}, 'Series: '), seriesText(b)),
     ...KINDS.filter(([k]) => b.tags[k].length).map(([k, label]) =>
       el('p', {}, el('strong', {}, label + ': '), b.tags[k].join(', '))),
@@ -454,13 +535,19 @@ function editTags(b) {
   const fields = KINDS.map(([k]) => el('input', { value: b.tags[k].join(', ') }));
   const series = el('input', { value: b.series?.[0]?.name || '' });
   const part = el('input', { type: 'number', min: 1, value: b.series?.[0]?.part || '' });
-  openSheet(el('h2', {}, 'Edit details'), el('label', {}, 'Series', series), el('label', {}, 'Part number', part),
+  const link = el('input', { type: 'url', value: b.url || '', placeholder: 'https://archiveofourown.org/works/…' });
+  const done = el('select', {}, [['', 'Unknown'], ['yes', 'Complete'], ['no', 'In progress']].map(([value, label]) => el('option', { value }, label)));
+  done.value = b.complete === true ? 'yes' : b.complete === false ? 'no' : '';
+  openSheet(el('h2', {}, 'Edit details'), el('label', {}, 'AO3 link', link), el('label', {}, 'Completion', done), el('label', {}, 'Series', series), el('label', {}, 'Part number', part),
     el('p', { className: 'muted' }, 'Separate tags with commas.'),
     KINDS.map(([, label], i) => el('label', {}, label, fields[i])),
     btn('Save', async () => {
       KINDS.forEach(([k], i) => { b.tags[k] = [...new Set(fields[i].value.split(',').map(s => s.trim()).filter(Boolean))]; });
       const first = series.value.trim() ? [{ name: series.value.trim(), part: Number(part.value) || null }] : [];
       b.series = [...first, ...(b.series || []).slice(1)];
+      if (link.value.trim() && !workURL(link.value)) { alert('That is not a link to an AO3 work.'); return; }
+      b.url = workURL(link.value);
+      b.complete = done.value ? done.value === 'yes' : null;
       await put('books', b); sheet.close(); showBook(b.id);
     }, 'primary'));
 }
@@ -541,17 +628,89 @@ async function chooseCollections(b) {
     }));
 }
 
+/* ---------- search inside stories ---------- */
+// The reader and search must split a chapter the same way, so both use this.
+function chapterBody(html) {
+  const body = el('article', { id: 'text' });
+  body.innerHTML = html;
+  if (!body.querySelector(BLOCKS)) body.innerHTML = '<p>' + body.innerHTML + '</p>';
+  return { body, blocks: [...body.querySelectorAll(BLOCKS)] };
+}
+const fold = v => v.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, ' ').toLowerCase();
+
+async function findPhrase(phrase, onlyId) {
+  const q = fold(phrase.trim()), hits = [];
+  const books = onlyId ? [await get('books', onlyId)] : sortBooks(await all('books'), 'title');
+  for (const b of books) {
+    const { chapters } = await get('content', b.id);
+    for (let ch = 0; ch < chapters.length; ch++) {
+      const { blocks } = chapterBody(chapters[ch].html);
+      for (let para = 0; para < blocks.length; para++) {
+        if (blocks[para].querySelector(BLOCKS)) continue; // its inner blocks are searched instead
+        const raw = text(blocks[para]), at = fold(raw).indexOf(q);
+        if (at < 0) continue;
+        hits.push({ b, ch, para, chapter: chapters[ch].title,
+          snippet: (at > 40 ? '…' : '') + raw.slice(Math.max(0, at - 40), at + q.length + 60) });
+        if (hits.length === 100) return hits;
+      }
+    }
+  }
+  return hits;
+}
+
+function searchSheet(onlyId) {
+  const input = el('input', { type: 'search', placeholder: 'Word or phrase', enterKeyHint: 'search' });
+  const results = el('div');
+  const run = async () => {
+    if (input.value.trim().length < 2) { results.replaceChildren(el('p', { className: 'muted' }, 'Type at least 2 characters.')); return; }
+    results.replaceChildren(el('p', { className: 'muted' }, 'Searching…'));
+    const hits = await findPhrase(input.value, onlyId);
+    results.replaceChildren(
+      el('p', { className: 'muted' }, hits.length === 100 ? 'Showing the first 100 matches.' : hits.length === 1 ? '1 match' : hits.length + ' matches'),
+      ...hits.map(h => el('div', { className: 'card', onclick: () => {
+        sheet.close();
+        if (!onlyId) back = { label: 'Library', go: showLibrary };
+        showReader(h.b.id, h.ch, h.para, true);
+      } }, el('div', { className: 'muted' }, (onlyId ? '' : h.b.title + ' · ') + h.chapter), el('div', {}, h.snippet))));
+  };
+  input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); input.blur(); run(); } };
+  openSheet(el('h2', {}, onlyId ? 'Search this story' : 'Search all stories'), input, btn('Search', run, 'primary'), results);
+}
+
 /* ---------- reader ---------- */
-async function showReader(id, ch, para) {
+function lookSheet() {
+  const set = key => value => { localStorage.setItem(key, value); applyLook(); };
+  const size = d => () => set('size')(Math.min(28, Math.max(14, Number(pref('size', 18)) + d)));
+  openSheet(el('h2', {}, 'Reading settings'),
+    el('h2', {}, 'Theme'), choice([['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark'], ['black', 'Black']], pref('theme', 'auto'), set('theme')),
+    el('h2', {}, 'Text size'), el('div', { className: 'row' }, btn('A−', size(-2)), btn('A+', size(2))),
+    el('h2', {}, 'Font'), choice([['serif', 'Serif'], ['sans', 'Sans-serif']], pref('font', 'serif'), set('font')),
+    el('h2', {}, 'Line spacing'), choice([['1.4', 'Compact'], ['1.7', 'Normal'], ['2.1', 'Roomy']], pref('leading', '1.7'), set('leading')));
+}
+
+async function nextInSeries(book) {
+  const others = (await all('books')).filter(b => b.id !== book.id);
+  for (const mine of book.series || []) {
+    if (!mine.part) continue;
+    const later = others.map(b => ({ b, part: b.series?.find(x => x.name === mine.name)?.part }))
+      .filter(x => x.part > mine.part).sort((x, y) => x.part - y.part);
+    if (later.length) return later[0];
+  }
+  return null;
+}
+
+// "peek" shows a search result without moving your saved place or changing the status.
+async function showReader(id, ch, para, peek = false) {
   stopTracking();
   const content = await get('content', id);
+  const book = await get('books', id);
   const notes = (await all('notes')).filter(n => n.bookId === id && n.ch === ch);
-  const body = el('article', { id: 'text' });
-  body.innerHTML = content.chapters[ch].html;
-  // Text that is not wrapped in a block still needs to be tappable.
-  if (!body.querySelector(BLOCKS)) body.innerHTML = '<p>' + body.innerHTML + '</p>';
-  const blocks = [...body.querySelectorAll(BLOCKS)];
+  const last = ch === content.chapters.length - 1;
+  const next = last ? await nextInSeries(book) : null;
+  const nextPlace = next && await get('places', next.b.id);
+  const { body, blocks } = chapterBody(content.chapters[ch].html);
   notes.forEach(n => blocks[n.para]?.classList.add('marked'));
+  if (peek) blocks[para]?.classList.add('hit');
   body.onclick = e => {
     if (e.target.closest('a')) return;
     const block = e.target.closest(BLOCKS);
@@ -563,38 +722,38 @@ async function showReader(id, ch, para) {
       block.classList.add('marked'); sheet.close();
     }, 'primary'));
   };
-  const size = d => {
-    const next = Math.min(28, Math.max(14, Number(localStorage.getItem('size') || 18) + d));
-    localStorage.setItem('size', next);
-    document.documentElement.style.setProperty('--size', next + 'px');
-  };
-  size(0);
-  const nav = () => el('div', { className: 'row' },
-    ch > 0 && btn('‹ Previous', () => showReader(id, ch - 1, 0)),
-    ch < content.chapters.length - 1 && btn('Next ›', () => showReader(id, ch + 1, 0), 'primary'));
   const bar = el('div', { className: 'bar' }, el('div', { className: 'row' },
-    btn('‹ Book', () => showBook(id)), btn('A−', () => size(-2)), btn('A+', () => size(2)),
+    btn('‹ Book', () => showBook(id)), btn('Aa', lookSheet),
     el('span', { className: 'muted' }, `${ch + 1} / ${content.chapters.length}`)));
-  app.replaceChildren(bar, el('h2', {}, content.chapters[ch].title), body, nav());
+  const top = () => Math.max(0, blocks.findIndex(x => x.getBoundingClientRect().bottom > bar.getBoundingClientRect().bottom + 8));
+  if (peek) bar.append(el('div', { className: 'row' }, el('span', { className: 'muted' }, 'Search result. Your place is unchanged.'),
+    btn('Read from here', () => showReader(id, ch, top()), 'tag')));
+  const nav = el('div', { className: 'row' },
+    ch > 0 && btn('‹ Previous', () => showReader(id, ch - 1, 0, peek)),
+    !last && btn('Next ›', () => showReader(id, ch + 1, 0, peek), 'primary'),
+    next && btn(`Next in series: ${next.b.title} ›`, () => {
+      const resume = statusOf(next.b, nextPlace) !== 'finished' && nextPlace;
+      showReader(next.b.id, resume ? resume.ch : 0, resume ? resume.para : 0);
+    }, 'primary'));
+  app.replaceChildren(bar, el('h2', {}, content.chapters[ch].title), body, nav);
 
   if (para > 0 && blocks[para]) scrollTo(0, blocks[para].getBoundingClientRect().top + scrollY - bar.offsetHeight - 4);
   else scrollTo(0, 0);
+  if (peek) return;
   const checkEnd = () => {
-    if (ch === content.chapters.length - 1 && body.getBoundingClientRect().bottom <= innerHeight + 10) setStatus(id, 'finished');
+    if (last && body.getBoundingClientRect().bottom <= innerHeight + 10) setStatus(id, 'finished');
   };
-  const book = await get('books', id);
-  if (book.status !== 'finished') await setStatus(id, 'reading');
+  // Finished and dropped stay as they are when you reopen a story.
+  if (!['finished', 'dropped'].includes(book.status)) await setStatus(id, 'reading');
   checkEnd();
-  const remember = () => {
-    checkEnd();
-    const top = bar.getBoundingClientRect().bottom;
-    const i = blocks.findIndex(x => x.getBoundingClientRect().bottom > top + 8);
-    put('places', { id, ch, para: Math.max(0, i) });
-  };
   put('places', { id, ch, para });
-  window.onscroll = () => { clearTimeout(saveTimer); saveTimer = setTimeout(remember, 250); };
+  window.onscroll = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { checkEnd(); put('places', { id, ch, para: top() }); }, 250);
+  };
 }
 
+applyLook();
 openDB().then(d => { db = d; return showLibrary(); })
   .catch(e => { app.textContent = 'Shelf could not open its storage: ' + e.message; });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
