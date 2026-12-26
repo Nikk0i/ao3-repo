@@ -23,11 +23,12 @@ const COLORS = [['wine','Wine'],['navy','Navy'],['forest','Forest'],['plum','Plu
 const known = name => COLORS.some(([k]) => k === name) ? name : 'wine';
 const iconFile = name => known(name) === 'wine' ? 'icon.png' : `icon-${known(name)}.png`;
 const THEMES = [['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark'], ['black', 'Black']];
-const PREFS = ['theme', 'accent', 'icon', 'size', 'leading', 'font', 'sort', 'reverse']; // saved in backups
+const PREFS = ['theme', 'accent', 'icon', 'size', 'leading', 'font', 'sort', 'reverse', 'home', 'story']; // saved in backups
 function applyLook() {
   const root = document.documentElement;
   root.dataset.theme = pref('theme', 'auto');
   root.dataset.accent = known(pref('accent', 'wine'));
+  root.dataset.home = pref('home', 'classic');
   // iPhone reads this at the moment you choose "Add to Home Screen".
   document.querySelector('link[rel="apple-touch-icon"]').href = iconFile(pref('icon', 'wine'));
   root.style.setProperty('--size', pref('size', '18') + 'px');
@@ -92,8 +93,10 @@ function el(tag, props, ...kids) {
   e.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false));
   return e;
 }
-const btn = (label, onclick, cls = '') => el('button', { type: 'button', onclick, className: cls }, label);
+const btn = (label, onclick, cls = '') => el('button', { type: 'button', onclick, className: cls }, label); // label: text or nodes
+let panel = null; // the story pop-up to redraw, if one is showing
 function openSheet(...kids) {
+  panel = null;
   const x = btn('✕', () => sheet.close(), 'x');
   x.ariaLabel = 'Close';
   sheet.replaceChildren(el('div', { className: 'xbar' }, x), ...kids.flat());
@@ -478,7 +481,14 @@ function settingsSheet() {
     try { await navigator.clipboard.writeText(link()); copy.textContent = 'Copied'; }
     catch { copy.textContent = link(); }
   });
+  const home = value => {
+    save('home', value);
+    // Redraw the screen behind the pop-up in the new layout.
+    ({ Library: showLibrary, Collections: showCollections, Ideas: showIdeas })[document.querySelector('.tabs .on')?.textContent]?.();
+  };
   openSheet(el('h2', {}, 'Settings'),
+    el('h2', {}, 'Home layout'), choice([['classic', 'Classic'], ['tidy', 'Tidy list']], pref('home', 'classic'), home),
+    el('h2', {}, 'Story page'), choice([['classic', 'Classic'], ['tabs', 'Tabs'], ['chapters', 'Chapters first']], pref('story', 'classic'), v => save('story', v)),
     el('h2', {}, 'Theme'), choice(THEMES, pref('theme', 'auto'), v => save('theme', v)),
     el('h2', {}, 'Color'), picker('accent', 'swatch', v => el('i', { className: 'dot ' + v })),
     el('h2', {}, 'App icon'), picker('icon', 'swatch', v => el('img', { src: iconFile(v), alt: '', width: 56, height: 56 })),
@@ -500,7 +510,7 @@ let addOpen = false;
 let back = { label: 'Library', go: () => showLibrary() }; // where the book page returns to
 
 const mainFirst = b => [...b.tags.character].sort((x, y) => (b.main || []).includes(y) - (b.main || []).includes(x));
-const tagRow = (label, kind, items) => items.length ? el('div', { className: 'tagrow ' + kind }, el('span', { className: 'taglabel' }, label), items) : null;
+const tagRow = (label, kind, items) => items.length ? el('div', { className: 'tagrow ' + kind }, el('span', { className: 'taglabel' }, label), el('div', { className: 'chips' }, items)) : null;
 const chip = (name, main) => el('span', { className: main ? 'chip main' : 'chip' }, main ? '★ ' + name : name);
 
 // A short version for library cards: a few of each kind, then "+N".
@@ -518,7 +528,11 @@ function cardTags(b) {
 }
 
 // Every tag, for the story page. Tapping a character marks or unmarks them as a main character.
-function storyTags(b) {
+function storyTags(b, table) {
+  // The table version (used by the other layouts) has labels down the side and shorter names.
+  const show = n => table ? shortName(n) : n;
+  const ship = n => table ? shortShip(n) : n;
+  const label = (long, short) => table ? short : long;
   const people = mainFirst(b).map(name => {
     const button = btn('', async () => {
       const on = !(b.main || []).includes(name);
@@ -529,30 +543,100 @@ function storyTags(b) {
     const paint = () => {
       const on = (b.main || []).includes(name);
       button.className = on ? 'chip main' : 'chip';
-      button.textContent = on ? '★ ' + name : name;
+      button.textContent = (on ? '★ ' : '') + show(name);
       button.ariaPressed = String(on);
     };
     paint();
     return button;
   });
-  const chips = names => names.map(n => chip(n));
-  return el('div', { className: 'storytags' },
-    tagRow('Fandom', 'fandom', chips(b.tags.fandom)),
+  const chips = (names, f = x => x) => names.map(n => chip(f(n)));
+  return el('div', { className: table ? 'storytags table' : 'storytags' },
+    tagRow('Fandom', 'fandom', chips(b.tags.fandom, show)),
     tagRow('Series', 'series', (b.series || []).map(x => chip((x.part ? `Part ${x.part} of ` : '') + x.name))),
-    tagRow('Relationships', 'ship', chips(b.tags.relationship)),
-    tagRow('Characters', 'char', people),
+    tagRow(label('Relationships', 'Bonds'), 'ship', chips(b.tags.relationship, ship)),
+    tagRow(label('Characters', 'Cast'), 'char', people),
     people.length ? el('div', { className: 'muted' }, 'Tap a character to mark them as a main character.') : null,
-    tagRow('Other tags', 'other', chips(b.tags.freeform)),
+    tagRow(label('Other tags', 'Tags'), 'other', chips(b.tags.freeform)),
     tagRow('Rating', 'plain', chips(b.tags.rating)),
-    tagRow('Warnings', 'plain', chips(b.tags.warning)),
-    tagRow('Category', 'plain', chips(b.tags.category)));
+    tagRow(label('Warnings', 'Warning'), 'plain', chips(b.tags.warning)),
+    tagRow(label('Category', 'Type'), 'plain', chips(b.tags.category)));
+}
+
+// "Yagi Toshinori | All Might" reads as "All Might"; fandoms lose the "(Anime & Manga)" part.
+const shortName = n => n.split('|').pop().replace(/\s*\([^)]*\)\s*$/, '').trim() || n;
+const splitShip = rel => rel.split(/\s+([\/&])\s+|(?<=\S)(\/)(?=\S)/).filter(x => x !== undefined);
+const shortShip = rel => splitShip(rel).map((x, i) => i % 2 ? ` ${x} ` : shortName(x)).join('');
+const shortWords = n => n < 1000 ? n + ' words' : Math.round(n / 1000) + 'k words';
+// Where you are, counting real chapters only (not the short "Part One" title pages).
+function progress(b, content, place) {
+  const rows = storyParts({ content }).flatMap(p => p.rows);
+  const before = place ? rows.filter(i => i < place.ch).length : 0;
+  return { number: Math.min(before + 1, rows.length), total: rows.length,
+    percent: statusOf(b, place) === 'finished' ? 100 : Math.round(before / Math.max(1, rows.length) * 100) };
+}
+const openFrom = (b, from) => () => {
+  back = { label: from === showLibrary ? 'Library' : 'Collection', go: from };
+  showBook(b.id);
+};
+function track(value) {
+  const fill = el('i');
+  fill.style.width = value + '%';
+  return el('div', { className: 'track' }, fill);
+}
+
+// Main characters and who they're paired with, in one line.
+function peopleLine(b) {
+  const rels = b.tags.relationship, mains = (b.main || []).filter(n => b.tags.character.includes(n));
+  const more = n => n > 0 && el('span', { className: 'muted' }, ' +' + n);
+  if (mains.length) {
+    const withMain = rels.map(splitShip).filter(p => p.some((x, i) => !(i % 2) && x === mains[0])).slice(0, 2);
+    const partners = withMain.map((p, i) => (i && p[1] === withMain[0][1] ? '' : p[1] + ' ') +
+      p.filter((x, j) => !(j % 2) && x !== mains[0]).map(shortName).join(' & ')).join(', ');
+    return el('div', {}, el('strong', {}, mains.map(n => '★ ' + shortName(n)).join(', ')), partners && ' ' + partners, more(rels.length - withMain.length));
+  }
+  if (rels.length) return el('div', {}, rels.slice(0, 2).map(shortShip).join(' · '), more(rels.length - 2));
+  const people = b.tags.character;
+  return people.length ? el('div', {}, people.slice(0, 3).map(shortName).join(', '), more(people.length - 3)) : null;
+}
+
+function tidyCard(b, places, from) {
+  const place = places.get(b.id), status = statusOf(b, place);
+  const fandom = b.tags.fandom[0];
+  let bar = null;
+  if (status === 'reading' && place) {
+    bar = el('div', { className: 'progress' });
+    get('content', b.id).then(content => {
+      const at = progress(b, content, place);
+      bar.append(track(at.percent), el('span', { className: 'muted' }, `Ch ${at.number} of ${at.total}`));
+    });
+  }
+  return el('div', { className: 'card tidy', onclick: openFrom(b, from) },
+    el('div', { className: 'tidyhead' }, el('h2', {}, b.title), el('span', { className: 'state ' + status }, STATUS[status])),
+    el('div', { className: 'muted' }, [b.author, fandom && shortName(fandom), shortWords(b.words),
+      b.complete === true ? 'Complete' : b.complete === false ? 'In progress' : '', seriesText(b)].filter(Boolean).join(' · ')),
+    peopleLine(b),
+    b.tags.freeform.length > 0 && el('div', { className: 'muted oneline' }, b.tags.freeform.join(' · ')),
+    b.stars > 0 && el('div', { className: 'stars' }, stars(b.stars)),
+    bar);
+}
+
+// The banner for the story you opened most recently and haven't finished.
+async function continueBanner(books, places) {
+  const [b] = books.filter(x => places.has(x.id) && statusOf(x, places.get(x.id)) === 'reading')
+    .sort((x, y) => (places.get(y.id).at || 0) - (places.get(x.id).at || 0) || y.added - x.added);
+  if (!b) return null;
+  const place = places.get(b.id), content = await get('content', b.id), { chapters } = content;
+  return el('div', { className: 'banner', onclick: openFrom(b, showLibrary) },
+    el('div', { className: 'kicker' }, 'Continue reading'),
+    el('h2', {}, b.title),
+    el('div', {}, chapters[place.ch]?.title || ''),
+    el('div', { className: 'progress' }, track(progress(b, content, place).percent),
+      btn('Resume', e => { e.stopPropagation(); showReader(b.id, place.ch, place.para); })));
 }
 
 function bookCard(b, places, from) {
-  return el('div', { className: 'card', onclick: () => {
-    back = { label: from === showLibrary ? 'Library' : 'Collection', go: from };
-    showBook(b.id);
-  } },
+  if (pref('home', 'classic') === 'tidy') return tidyCard(b, places, from);
+  return el('div', { className: 'card', onclick: openFrom(b, from) },
     el('h2', {}, b.title),
     el('span', { className: 'status ' + statusOf(b, places.get(b.id)) }, STATUS[statusOf(b, places.get(b.id))]),
     el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words', b.complete === true ? 'Complete' : b.complete === false ? 'In progress' : '']
@@ -572,7 +656,16 @@ async function showLibrary() {
   const books = await all('books');
   const places = new Map((await all('places')).map(p => [p.id, p]));
   const list = el('div');
+  const tidy = pref('home', 'classic') === 'tidy';
+  const banner = tidy ? await continueBanner(books, places) : null;
+  // Quick buttons for the tidy layout; the Filter pop-up can still pick several at once.
+  const pills = [['', `All ${books.length}`], ['reading', 'Reading'], ['unread', 'Unread'], ['finished', 'Finished']].map(([value, label]) => {
+    const pill = btn(label, () => { filter.status.clear(); if (value) filter.status.add(value); draw(); }, 'pill');
+    pill.dataset.value = value;
+    return pill;
+  });
   const draw = () => {
+    for (const x of pills) x.ariaPressed = String(x.dataset.value ? filter.status.size === 1 && filter.status.has(x.dataset.value) : !filter.status.size);
     const q = filter.q.toLowerCase();
     const shown = books.filter(b => {
       if (filter.source !== 'all' && sourceOf(b) !== filter.source) return false;
@@ -604,10 +697,16 @@ async function showLibrary() {
   const plus = btn('+', () => { adding.hidden = !adding.hidden; addOpen = !adding.hidden; plus.ariaExpanded = String(addOpen); }, 'plus');
   plus.ariaLabel = 'Add stories';
   // The add buttons open below the tabs, so the header and tabs never move.
-  app.replaceChildren(header(plus), tabs('library'), adding,
-    el('div', { className: 'row' },
-      btn(activeFilters() ? `Filter (${activeFilters()})` : 'Filter', () => filterSheet(books)), btn('Search inside', () => searchSheet()), btn('Back up', backup)),
-    picker, folder, search, el('div', { className: 'row sort' }, sort, flip), list);
+  const filterButton = () => btn(activeFilters() ? `Filter (${activeFilters()})` : tidy ? 'Sort & filter' : 'Filter',
+    () => filterSheet(books, tidy && [el('h2', {}, 'Sort'), el('div', { className: 'row sort' }, sort, flip),
+      el('div', { className: 'row' }, btn('Search inside stories', () => searchSheet()), btn('Back up', backup))]));
+  // Nodes that aren't there are filtered out, or they would print as "null".
+  app.replaceChildren(...(tidy
+    ? [header(plus), tabs('library'), adding, picker, folder, banner,
+      el('div', { className: 'findrow' }, search, filterButton()), el('div', { className: 'pills' }, pills), list]
+    : [header(plus), tabs('library'), adding,
+      el('div', { className: 'row' }, filterButton(), btn('Search inside', () => searchSheet()), btn('Back up', backup)),
+      picker, folder, search, el('div', { className: 'row sort' }, sort, flip), list]).filter(Boolean));
   draw();
 }
 
@@ -625,7 +724,7 @@ function choice(options, current, onPick) {
   return el('div', { className: 'row' }, buttons);
 }
 
-function filterSheet(books) {
+function filterSheet(books, extra) {
   const statuses = Object.entries(STATUS).map(([value, label]) => {
     const b = btn(label, () => {
       if (!filter.status.delete(value)) filter.status.add(value);
@@ -667,12 +766,12 @@ function filterSheet(books) {
     }
     none.hidden = any;
   } });
-  openSheet(el('h2', {}, 'Filter'), basics,
+  openSheet(el('h2', {}, 'Filter'), extra || [], basics,
     el('h2', {}, 'Tags'), el('p', { className: 'muted' }, 'Tap once to include, twice to exclude, three times to clear.'),
     sections.length ? [search, none, ...sections.map(x => x.box)] : el('p', {}, 'No tags yet.'),
     btn('Clear all', () => {
       filter.tags.clear(); filter.status.clear(); filter.source = 'all'; filter.length = filter.done = 'any';
-      showLibrary(); filterSheet(books);
+      showLibrary(); filterSheet(books, extra);
     }));
 }
 
@@ -692,47 +791,111 @@ function pasteStory() {
 }
 
 /* ---------- book page ---------- */
+let view = {}; // which tab or part is open on the story page
+let shownStory; // the story on screen, as last read from storage
+
 async function showBook(id) {
   stopTracking();
   const [b, content, place, notes] = [await get('books', id), await get('content', id), await get('places', id), await all('notes')];
   const mine = notes.filter(n => n.bookId === id).sort((x, y) => x.ch - y.ch || x.para - y.para);
+  if (view.id !== id) view = { id, tab: 'About', part: null };
+  const story = shownStory = { id, b, content, place, mine };
+  const layout = { tabs: tabsPage, chapters: chaptersPage }[pref('story', 'classic')] || classicPage;
   // replaceChildren prints "false" for a skipped item, so those are filtered out.
-  app.replaceChildren(...[
-    el('div', { className: 'row' }, btn('‹ ' + back.label, back.go)),
+  app.replaceChildren(...layout(story).filter(Boolean));
+  scrollTo(0, 0);
+  if (sheet.open && panel?.id === id) { const y = sheet.scrollTop; panel.open(); sheet.scrollTop = y; }
+}
+
+/* pieces shared by the three layouts */
+const backRow = (...extra) => el('div', { className: 'topline' }, btn('‹ ' + back.label, back.go), extra);
+const statusRow = ({ id, b, place }) => el('div', { className: 'row' }, Object.entries(STATUS).map(([value, label]) =>
+  btn(label, async () => { await setStatus(id, value); showBook(id); }, statusOf(b, place) === value ? 'tag on' : 'tag')));
+const starRow = ({ id, b }) => el('div', { className: 'row rate' }, [1, 2, 3, 4, 5].map(n => {
+  const star = btn(n <= (b.stars || 0) ? '★' : '☆', async () => {
+    b.stars = b.stars === n ? 0 : n; // tap the same star again to clear
+    await put('books', b); showBook(id);
+  }, 'star');
+  star.ariaLabel = n + (n === 1 ? ' star' : ' stars');
+  return star;
+}));
+const summaryText = ({ b }) => b.summary ? el('p', { className: 'summary' }, b.summary) : null;
+const resume = ({ id, place }, cls) => btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), cls);
+const otherActions = ({ id, b }) => [
+  workURL(b.url) && el('a', { className: 'btn', href: workURL(b.url), target: '_blank', rel: 'noopener noreferrer' }, 'Open on AO3'),
+  btn('Search this story', () => searchSheet(id))];
+const manageButtons = ({ id, b, content, mine }) => [
+  btn(b.pinned ? 'Unpin' : 'Pin to top', async () => { b.pinned = !b.pinned; await put('books', b); showBook(id); }),
+  btn('Collections', () => chooseCollections(b)),
+  btn('Edit details', () => editTags(b)),
+  btn('Delete chapters', () => chapterSheet(id)),
+  btn('Save a copy', () => shareFile(b.title.replace(/[^\p{L}\p{N} _-]/gu, '') + '.html',
+    `<!DOCTYPE html><meta charset="utf-8"><title>${esc(b.title)}</title><h1>${esc(b.title)}</h1>` +
+    content.chapters.map(c => `<h2>${esc(c.title)}</h2>${c.html}`).join(''), 'text/html')),
+  btn('Delete book', async () => {
+    if (!confirm(`Delete "${b.title}" and its bookmarks and comments?`)) return;
+    for (const n of mine) await del('notes', n.id);
+    for (const s of ['books', 'content', 'places']) await del(s, id);
+    for (const c of await all('collections')) if (c.books.includes(id)) await put('collections', { ...c, books: c.books.filter(x => x !== id) });
+    sheet.close(); back.go();
+  })];
+const noteBox = ({ b }) => el('label', {}, 'Private note', el('textarea', { rows: 3, value: b.note || '', placeholder: 'Only you can see this',
+  oninput: e => { b.note = e.target.value; put('books', b); } }));
+const bookmarkList = ({ id, content, mine }) => mine.length ? mine.map(n => el('div', { className: 'card' },
+  el('div', { onclick: () => { sheet.close(); showReader(id, n.ch, n.para); } },
+    el('div', { className: 'muted' }, content.chapters[n.ch].title + ' · “' + n.snippet + '”'),
+    el('div', {}, n.text || 'Bookmark')),
+  btn('Remove', async () => { await del('notes', n.id); showBook(id); }, 'tag'))) : [el('p', { className: 'muted' }, 'Tap a paragraph while reading to add one.')];
+
+// A story pop-up that redraws itself after you change something in it.
+function storyPanel(id, title, build) {
+  const open = () => { openSheet(el('h2', {}, title), build()); panel = { id, open }; };
+  open();
+}
+function moreButton(story) {
+  const more = btn('⋯', () => storyPanel(story.id, 'Edit and manage', () =>
+    [el('div', { className: 'row' }, otherActions(shownStory)), el('div', { className: 'row' }, manageButtons(shownStory))]), 'plus');
+  more.ariaLabel = 'Edit and manage';
+  return more;
+}
+
+function chapterRow({ id, b, place }, c, i) {
+  const status = statusOf(b, place), here = place?.ch === i && status !== 'finished';
+  const read = status === 'finished' || (status !== 'unread' && place && i < place.ch);
+  return btn([el('span', {}, c.title), el('small', {}, here ? 'You are here' : read ? '✓' : '')],
+    () => showReader(id, i, place?.ch === i ? place.para : 0), here ? 'chline here' : 'chline');
+}
+
+// Short "Part One: ..." pages split a story into parts.
+function storyParts({ content }) {
+  const parts = [];
+  content.chapters.forEach((c, i) => {
+    const heading = /^(part|book|arc|act|volume)\s+(\d+|[ivxl]+|one|two|three|four|five|six|seven|eight|nine|ten)\b/i.test(c.title) &&
+      text(new DOMParser().parseFromString(c.html, 'text/html').body).length < 600;
+    if (heading) parts.push({ name: c.title, start: i, page: i, rows: [] });
+    else {
+      if (!parts.length) parts.push({ name: '', start: i, page: null, rows: [] });
+      parts[parts.length - 1].rows.push(i);
+    }
+  });
+  return parts;
+}
+const chapterCount = story => storyParts(story).reduce((n, p) => n + p.rows.length, 0);
+const resumeWide = ({ id, b, content, place }) => btn(place ? `Continue chapter ${progress(b, content, place).number}` : 'Start reading',
+  () => showReader(id, place?.ch || 0, place?.para || 0), 'primary wide');
+const metaLine = ({ b }) => el('div', { className: 'muted' }, [b.author, ...b.tags.fandom.slice(0, 1).map(shortName), ...b.tags.rating, ...b.tags.category,
+  b.complete === true ? 'Complete' : b.complete === false ? 'In progress' : ''].filter(Boolean).join(' · '));
+
+function classicPage(story) {
+  const { id, b, content, place } = story;
+  return [
+    backRow(),
     el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
-    el('div', { className: 'row' }, Object.entries(STATUS).map(([value, label]) =>
-      btn(label, async () => { await setStatus(id, value); showBook(id); }, statusOf(b, place) === value ? 'tag on' : 'tag'))),
-    el('div', { className: 'row rate' }, [1, 2, 3, 4, 5].map(n => {
-      const star = btn(n <= (b.stars || 0) ? '★' : '☆', async () => {
-        b.stars = b.stars === n ? 0 : n; // tap the same star again to clear
-        await put('books', b); showBook(id);
-      }, 'star');
-      star.ariaLabel = n + (n === 1 ? ' star' : ' stars');
-      return star;
-    })),
-    b.summary ? el('p', { className: 'summary' }, b.summary) : null,
-    el('div', { className: 'row' },
-      btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
-      workURL(b.url) && el('a', { className: 'btn', href: workURL(b.url), target: '_blank', rel: 'noopener noreferrer' }, 'Open on AO3'),
-      btn('Search this story', () => searchSheet(id))),
-    el('details', { className: 'manage' }, el('summary', {}, 'Edit and manage'), el('div', { className: 'row' },
-      btn(b.pinned ? 'Unpin' : 'Pin to top', async () => { b.pinned = !b.pinned; await put('books', b); showBook(id); }),
-      btn('Collections', () => chooseCollections(b)),
-      btn('Edit details', () => editTags(b)),
-      btn('Delete chapters', () => chapterSheet(id)),
-      btn('Save a copy', () => shareFile(b.title.replace(/[^\p{L}\p{N} _-]/gu, '') + '.html',
-        `<!DOCTYPE html><meta charset="utf-8"><title>${esc(b.title)}</title><h1>${esc(b.title)}</h1>` +
-        content.chapters.map(c => `<h2>${esc(c.title)}</h2>${c.html}`).join(''), 'text/html')),
-      btn('Delete book', async () => {
-        if (!confirm(`Delete "${b.title}" and its bookmarks and comments?`)) return;
-        for (const n of mine) await del('notes', n.id);
-        for (const s of ['books', 'content', 'places']) await del(s, id);
-        for (const c of await all('collections')) if (c.books.includes(id)) await put('collections', { ...c, books: c.books.filter(x => x !== id) });
-        back.go();
-      }))),
+    statusRow(story), starRow(story), summaryText(story),
+    el('div', { className: 'row' }, resume(story, 'primary'), otherActions(story)),
+    el('details', { className: 'manage' }, el('summary', {}, 'Edit and manage'), el('div', { className: 'row' }, manageButtons(story))),
     storyTags(b),
-    el('label', {}, 'Private note', el('textarea', { rows: 3, value: b.note || '', placeholder: 'Only you can see this',
-      oninput: e => { b.note = e.target.value; put('books', b); } })),
+    noteBox(story),
     el('h2', {}, 'Chapters'),
     ...content.chapters.map((c, i) => {
       const last = place?.ch === i;
@@ -740,13 +903,78 @@ async function showBook(id) {
         c.title, last && el('div', { className: 'muted' }, 'Last opened'));
     }),
     el('h2', {}, 'Bookmarks and comments'),
-    ...(mine.length ? mine.map(n => el('div', { className: 'card' },
-      el('div', { onclick: () => showReader(id, n.ch, n.para) },
-        el('div', { className: 'muted' }, content.chapters[n.ch].title + ' · “' + n.snippet + '”'),
-        el('div', {}, n.text || 'Bookmark')),
-      btn('Remove', async () => { await del('notes', n.id); showBook(id); }, 'tag'))) : [el('p', { className: 'muted' }, 'Tap a paragraph while reading to add one.')])
-  ].filter(Boolean));
-  scrollTo(0, 0);
+    ...bookmarkList(story)];
+}
+
+function tabsPage(story) {
+  const { b, content, place } = story;
+  const stat = (value, label) => el('div', {}, el('b', {}, value), label);
+  const panes = {
+    About: el('div', {}, statusRow(story), starRow(story), summaryText(story), storyTags(b, true), noteBox(story)),
+    Chapters: el('div', {}, content.chapters.map((c, i) => chapterRow(story, c, i))),
+    Bookmarks: el('div', {}, bookmarkList(story)),
+  };
+  const buttons = Object.keys(panes).map(name => btn(name, () => { view.tab = name; paint(); }));
+  const paint = () => buttons.forEach(x => {
+    const on = x.textContent === view.tab;
+    x.classList.toggle('on', on); x.ariaPressed = String(on);
+    panes[x.textContent].hidden = !on;
+  });
+  paint();
+  return [
+    backRow(moreButton(story)),
+    el('h1', { className: 'serif' }, b.title), metaLine(story),
+    el('div', { className: 'stats' }, stat(shortWords(b.words).replace(' words', ''), 'words'), stat(String(chapterCount(story)), 'chapters'), stat(progress(b, content, place).percent + '%', 'read')),
+    resumeWide(story),
+    el('div', { className: 'subtabs' }, buttons),
+    ...Object.values(panes)];
+}
+
+function chaptersPage(story) {
+  const { id, b, content, place } = story;
+  const details = () => storyPanel(id, 'About this story', () => {
+    const now = shownStory;
+    return [statusRow(now), starRow(now), summaryText(now), storyTags(now.b, true), noteBox(now), el('h2', {}, 'Bookmarks and comments'), ...bookmarkList(now)];
+  });
+  const people = mainFirst(b), mains = people.filter(n => (b.main || []).includes(n));
+  const shown = people.slice(0, Math.max(4, mains.length));
+  const circles = shown.map(name => {
+    const on = mains.includes(name);
+    const person = btn([el('i', {}, name.split('|')[0].trim().split(/\s+/).slice(0, 2).map(w => [...w][0]).join('').toUpperCase()),
+      el('span', {}, (on ? '★ ' : '') + shortName(name))], async () => {
+      b.main = on ? b.main.filter(n => n !== name) : [...(b.main || []), name];
+      await put('books', b); showBook(id);
+    }, on ? 'person main' : 'person');
+    person.ariaPressed = String(on);
+    return person;
+  });
+  if (people.length > shown.length) circles.push(btn([el('i', {}, '+' + (people.length - shown.length)), el('span', {}, 'More')], details, 'person'));
+
+  const parts = storyParts(story);
+  const current = Math.max(0, parts.findIndex(p => p.page === place?.ch || p.rows.includes(place?.ch)));
+  const groups = parts.map((p, n) => {
+    const rows = [...(p.page === null ? [] : [p.page]), ...p.rows].map(i => chapterRow(story, content.chapters[i], i));
+    if (!p.name) return el('div', {}, rows);
+    const done = statusOf(b, place) === 'finished' ? p.rows.length
+      : statusOf(b, place) === 'unread' ? 0 : p.rows.filter(i => place && i < place.ch).length;
+    const box = el('div', { className: 'partbody' }, rows);
+    const head = btn([el('span', {}, p.name), el('small', {}, `${done} of ${p.rows.length}`)], () => {
+      box.hidden = !box.hidden; head.ariaExpanded = String(!box.hidden); view.part = box.hidden ? -1 : n;
+    }, 'chline parthead');
+    box.hidden = n !== (view.part ?? current);
+    head.ariaExpanded = String(!box.hidden);
+    return el('div', {}, head, box);
+  });
+  return [
+    el('div', { className: 'docked' },
+      backRow(moreButton(story)),
+      el('h1', { className: 'serif' }, b.title), metaLine(story),
+      circles.length ? el('div', { className: 'circles' }, circles) : null,
+      btn('Summary, ships and tags', details, 'wide'),
+      ...groups),
+    el('div', { className: 'dock' },
+      el('div', { className: 'docktext muted' }, el('span', { className: 'oneline' }, content.chapters[place?.ch || 0].title), el('span', {}, progress(b, content, place).percent + '%')),
+      resumeWide(story))];
 }
 
 function editTags(b) {
@@ -801,7 +1029,7 @@ async function removeChapter(id, i) {
   }
   const place = await get('places', id);
   if (place && place.ch > i) await put('places', { ...place, ch: place.ch - 1 });
-  else if (place && place.ch === i) await put('places', { id, ch: Math.min(i, content.chapters.length - 1), para: 0 });
+  else if (place && place.ch === i) await put('places', { ...place, ch: Math.min(i, content.chapters.length - 1), para: 0 });
   return gone;
 }
 async function chapterSheet(id) {
@@ -1064,10 +1292,10 @@ async function showReader(id, ch, para, peek = false) {
   // Finished and dropped stay as they are when you reopen a story.
   if (!['finished', 'dropped'].includes(book.status)) await setStatus(id, 'reading');
   checkEnd();
-  put('places', { id, ch, para });
+  put('places', { id, ch, para, at: Date.now() });
   window.onscroll = () => {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => { checkEnd(); put('places', { id, ch, para: top() }); }, 250);
+    saveTimer = setTimeout(() => { checkEnd(); put('places', { id, ch, para: top(), at: Date.now() }); }, 250);
   };
 }
 
