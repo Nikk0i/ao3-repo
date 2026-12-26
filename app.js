@@ -18,9 +18,18 @@ function workURL(href) {
   return m ? 'https://archiveofourown.org/works/' + m[1] : '';
 }
 const pref = (key, fallback) => localStorage.getItem(key) || fallback;
+// Accent colours, each with a matching Home Screen icon.
+const COLORS = [['wine','Wine'],['navy','Navy'],['forest','Forest'],['plum','Plum'],['slate','Slate'],['rose','Rose']];
+const known = name => COLORS.some(([k]) => k === name) ? name : 'wine';
+const iconFile = name => known(name) === 'wine' ? 'icon.png' : `icon-${known(name)}.png`;
+const THEMES = [['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark'], ['black', 'Black']];
+const PREFS = ['theme', 'accent', 'icon', 'size', 'leading', 'font', 'sort', 'reverse']; // saved in backups
 function applyLook() {
   const root = document.documentElement;
   root.dataset.theme = pref('theme', 'auto');
+  root.dataset.accent = known(pref('accent', 'wine'));
+  // iPhone reads this at the moment you choose "Add to Home Screen".
+  document.querySelector('link[rel="apple-touch-icon"]').href = iconFile(pref('icon', 'wine'));
   root.style.setProperty('--size', pref('size', '18') + 'px');
   root.style.setProperty('--leading', pref('leading', '1.7'));
   root.style.setProperty('--font', pref('font', 'serif') === 'sans' ? '-apple-system,system-ui,sans-serif' : 'Georgia,serif');
@@ -414,6 +423,7 @@ async function shareFile(name, data, type) {
 async function backup() {
   const data = { app: 'shelf', version: 1 };
   for (const s of STORES) data[s] = await all(s);
+  data.prefs = Object.fromEntries(PREFS.filter(k => localStorage.getItem(k)).map(k => [k, localStorage.getItem(k)]));
   await shareFile('shelf-backup.json', JSON.stringify(data), 'application/json');
 }
 async function restore(data) {
@@ -421,6 +431,66 @@ async function restore(data) {
   for (const c of data.content) c.chapters = c.chapters.map(ch => ({
     title: String(ch.title), html: cleanHTML(new DOMParser().parseFromString(ch.html, 'text/html').body) }));
   for (const s of STORES) for (const v of data[s] || []) await put(s, v); // older backups have no collections
+  for (const k of PREFS) if (typeof data.prefs?.[k] === 'string') localStorage.setItem(k, data.prefs[k]);
+  applyLook();
+}
+
+/* ---------- header and settings ---------- */
+function drawing(cls, shapes) {
+  const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('class', cls); svg.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of shapes) {
+    const shape = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) shape.setAttribute(k, v);
+    svg.append(shape);
+  }
+  return svg;
+}
+// Three books on a shelf, the same picture as the app icon.
+const logo = () => drawing('logo', [
+  ['rect', { x: 3.5, y: 5, width: 4.5, height: 14, rx: 1 }], ['rect', { x: 9.5, y: 2, width: 4.5, height: 17, rx: 1, class: 'soft' }],
+  ['rect', { x: 15.5, y: 7, width: 4.5, height: 12, rx: 1 }], ['rect', { x: 1, y: 20, width: 22, height: 2, rx: 1 }]]);
+const sliders = () => drawing('gear', [
+  ['path', { d: 'M3 6h11M18 6h3M3 12h3M10 12h11M3 18h9M16 18h5' }],
+  ['circle', { cx: 16, cy: 6, r: 2 }], ['circle', { cx: 8, cy: 12, r: 2 }], ['circle', { cx: 14, cy: 18, r: 2 }]]);
+function header(...extra) {
+  const settings = btn('', settingsSheet, 'plus');
+  settings.append(sliders()); settings.ariaLabel = 'Settings';
+  return el('div', { className: 'head' }, el('h1', {}, logo(), 'Shelf'), el('div', { className: 'headbuttons' }, extra, settings));
+}
+
+function settingsSheet() {
+  const save = (key, value) => { localStorage.setItem(key, value); applyLook(); };
+  // A row of tappable pictures or colour dots, with the chosen one outlined.
+  const picker = (key, cls, picture) => {
+    const buttons = COLORS.map(([value, label]) => {
+      const button = btn('', () => { save(key, value); paint(); }, cls);
+      button.append(picture(value), el('span', {}, label));
+      button.dataset.value = value;
+      return button;
+    });
+    const paint = () => buttons.forEach(x => { x.ariaPressed = String(x.dataset.value === known(pref(key, 'wine'))); });
+    paint();
+    return el('div', { className: 'swatches' }, buttons);
+  };
+  const link = () => `${location.origin}${location.pathname}?icon=${known(pref('icon', 'wine'))}`;
+  const copy = btn('Copy link', async () => {
+    try { await navigator.clipboard.writeText(link()); copy.textContent = 'Copied'; }
+    catch { copy.textContent = link(); }
+  });
+  openSheet(el('h2', {}, 'Settings'),
+    el('h2', {}, 'Theme'), choice(THEMES, pref('theme', 'auto'), v => save('theme', v)),
+    el('h2', {}, 'Color'), picker('accent', 'swatch', v => el('i', { className: 'dot ' + v })),
+    el('h2', {}, 'App icon'), picker('icon', 'swatch', v => el('img', { src: iconFile(v), alt: '', width: 56, height: 56 })),
+    el('details', {}, el('summary', {}, 'How to put this icon on your Home Screen'),
+      el('p', {}, 'iPhone can’t change the icon of an app you’ve already added, so you add Shelf again. The new copy starts empty:'),
+      el('ol', {},
+        el('li', {}, 'Tap Back up and save the file.'),
+        el('li', {}, 'Copy the link below and open it in Safari.'),
+        el('li', {}, 'Tap Share, then Add to Home Screen.'),
+        el('li', {}, 'Open the new icon, then tap + and Import file, and pick your backup.')),
+      el('p', {}, el('strong', {}, 'Only delete the old icon after you see your stories in the new one.'), ' Deleting it erases what’s saved in it.'),
+      el('div', { className: 'row' }, btn('Back up', backup), copy)));
 }
 
 /* ---------- library ---------- */
@@ -534,7 +604,7 @@ async function showLibrary() {
   const plus = btn('+', () => { adding.hidden = !adding.hidden; addOpen = !adding.hidden; plus.ariaExpanded = String(addOpen); }, 'plus');
   plus.ariaLabel = 'Add stories';
   // The add buttons open below the tabs, so the header and tabs never move.
-  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf'), plus), tabs('library'), adding,
+  app.replaceChildren(header(plus), tabs('library'), adding,
     el('div', { className: 'row' },
       btn(activeFilters() ? `Filter (${activeFilters()})` : 'Filter', () => filterSheet(books)), btn('Search inside', () => searchSheet()), btn('Back up', backup)),
     picker, folder, search, el('div', { className: 'row sort' }, sort, flip), list);
@@ -772,7 +842,7 @@ async function setMember(cid, bookId, inIt) {
 async function showCollections() {
   stopTracking();
   const list = byName(await all('collections'));
-  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf')), tabs('collections'),
+  app.replaceChildren(header(), tabs('collections'),
     el('div', { className: 'row' }, btn('New collection', () => openSheet(el('h2', {}, 'New collection'),
       nameForm('Create', '', async name => {
         const id = uid();
@@ -845,7 +915,7 @@ async function showIdeas() {
       i.tags ? el('div', { className: 'muted' }, i.tags) : null)));
     if (!shown.length) list.append(el('p', { className: 'muted' }, ideas.length ? 'No ideas match.' : 'No ideas yet.'));
   };
-  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf')), tabs('ideas'),
+  app.replaceChildren(header(), tabs('ideas'),
     el('div', { className: 'row' }, btn('New idea', () => ideaSheet(), 'primary')),
     choice([['all', 'All'], ['write', 'To write'], ['find', 'To find']], ideaFilter.kind, v => { ideaFilter.kind = v; draw(); }),
     el('input', { type: 'search', placeholder: 'Search ideas', value: ideaFilter.q, oninput: e => { ideaFilter.q = e.target.value; draw(); } }),
@@ -930,7 +1000,7 @@ function lookSheet() {
   const set = key => value => { localStorage.setItem(key, value); applyLook(); };
   const size = d => () => set('size')(Math.min(28, Math.max(14, Number(pref('size', 18)) + d)));
   openSheet(el('h2', {}, 'Reading settings'),
-    el('h2', {}, 'Theme'), choice([['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark'], ['black', 'Black']], pref('theme', 'auto'), set('theme')),
+    el('h2', {}, 'Theme'), choice(THEMES, pref('theme', 'auto'), set('theme')),
     el('h2', {}, 'Text size'), el('div', { className: 'row' }, btn('A−', size(-2)), btn('A+', size(2))),
     el('h2', {}, 'Font'), choice([['serif', 'Serif'], ['sans', 'Sans-serif']], pref('font', 'serif'), set('font')),
     el('h2', {}, 'Line spacing'), choice([['1.4', 'Compact'], ['1.7', 'Normal'], ['2.1', 'Roomy']], pref('leading', '1.7'), set('leading')));
@@ -1001,6 +1071,9 @@ async function showReader(id, ch, para, peek = false) {
   };
 }
 
+// A link ending in ?icon=navy picks that icon before you add it to the Home Screen.
+const linked = new URLSearchParams(location.search).get('icon');
+if (linked) localStorage.setItem('icon', known(linked));
 applyLook();
 openDB().then(d => { db = d; return showLibrary(); })
   .catch(e => { app.textContent = 'Shelf could not open its storage: ' + e.message; });
