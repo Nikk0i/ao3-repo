@@ -49,10 +49,10 @@ function sortBooks(books, key, reverse) {
 
 /* ---------- storage ---------- */
 let db;
-const STORES = ['books', 'content', 'places', 'notes', 'collections'];
+const STORES = ['books', 'content', 'places', 'notes', 'collections', 'ideas'];
 function openDB() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('shelf', 2);
+    const r = indexedDB.open('shelf', 3);
     r.onupgradeneeded = () => {
       for (const s of STORES) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s, { keyPath: 'id' });
     };
@@ -445,7 +445,8 @@ function bookCard(b, places, from) {
 }
 const tabs = active => el('div', { className: 'tabs' },
   btn('Library', showLibrary, active === 'library' ? 'on' : ''),
-  btn('Collections', showCollections, active === 'collections' ? 'on' : ''));
+  btn('Collections', showCollections, active === 'collections' ? 'on' : ''),
+  btn('Ideas', showIdeas, active === 'ideas' ? 'on' : ''));
 
 async function showLibrary() {
   history.replaceState(null, '', '#');
@@ -776,6 +777,56 @@ async function chooseCollections(b) {
       await put('collections', { id: uid(), name, books: [b.id] });
       chooseCollections(b);
     }));
+}
+
+/* ---------- story ideas ---------- */
+const KIND_OF_IDEA = { write: '✎ To write', find: '⌕ To find' };
+const ideaFilter = { kind: 'all', q: '' };
+
+async function showIdeas() {
+  stopTracking();
+  const ideas = (await all('ideas')).sort((a, b) => a.done - b.done || b.added - a.added);
+  const list = el('div');
+  const draw = () => {
+    const q = ideaFilter.q.toLowerCase();
+    const shown = ideas.filter(i => (ideaFilter.kind === 'all' || i.kind === ideaFilter.kind) &&
+      (!q || [i.title, i.text, i.tags].join(' ').toLowerCase().includes(q)));
+    list.replaceChildren(...shown.map(i => el('div', { className: i.done ? 'card done' : 'card', onclick: () => ideaSheet(i) },
+      el('h2', {}, i.title || 'Untitled idea'),
+      el('span', { className: 'status' }, KIND_OF_IDEA[i.kind] + (i.done ? (i.kind === 'write' ? ' · ✓ Written' : ' · ✓ Found') : '')),
+      i.text ? el('div', { className: 'preview' }, i.text) : null,
+      i.tags ? el('div', { className: 'muted' }, i.tags) : null)));
+    if (!shown.length) list.append(el('p', { className: 'muted' }, ideas.length ? 'No ideas match.' : 'No ideas yet.'));
+  };
+  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf')), tabs('ideas'),
+    el('div', { className: 'row' }, btn('New idea', () => ideaSheet(), 'primary')),
+    choice([['all', 'All'], ['write', 'To write'], ['find', 'To find']], ideaFilter.kind, v => { ideaFilter.kind = v; draw(); }),
+    el('input', { type: 'search', placeholder: 'Search ideas', value: ideaFilter.q, oninput: e => { ideaFilter.q = e.target.value; draw(); } }),
+    list);
+  draw();
+}
+
+// Saves as you type, so closing the pop-up never loses anything.
+function ideaSheet(existing) {
+  const idea = existing ? { ...existing } : { id: uid(), kind: ideaFilter.kind === 'find' ? 'find' : 'write', title: '', text: '', tags: '', done: false, added: Date.now() };
+  const save = () => (idea.title.trim() || idea.text.trim() || idea.tags.trim()) ? put('ideas', idea) : del('ideas', idea.id);
+  const field = (tag, key, props) => el(tag, { ...props, value: idea[key], oninput: e => { idea[key] = e.target.value; save(); } });
+  const done = el('input', { type: 'checkbox', checked: idea.done, onchange: () => { idea.done = done.checked; save(); } });
+  const doneText = el('span', {});
+  const label = () => { doneText.textContent = idea.kind === 'write' ? 'Written' : 'Found'; };
+  label();
+  openSheet(el('h2', {}, existing ? 'Edit idea' : 'New idea'),
+    choice(Object.entries(KIND_OF_IDEA), idea.kind, v => { idea.kind = v; label(); save(); }),
+    field('input', 'title', { placeholder: 'Short title' }),
+    field('textarea', 'text', { rows: 6, placeholder: 'The idea, or what you remember about the story' }),
+    field('input', 'tags', { placeholder: 'Fandom, ship, tropes' }),
+    el('label', { className: 'check' }, done, doneText),
+    el('div', { className: 'row' }, btn('Done', () => sheet.close(), 'primary'),
+      existing ? btn('Delete idea', async () => {
+        if (!confirm('Delete this idea?')) return;
+        await del('ideas', idea.id); sheet.close();
+      }) : null));
+  sheet.onclose = () => { sheet.onclose = null; showIdeas(); };
 }
 
 /* ---------- search inside stories ---------- */

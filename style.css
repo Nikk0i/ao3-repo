@@ -51,3 +51,5 @@ a.btn{text-decoration:none}
 .manage>summary{min-height:44px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;list-style:none}
 .manage>summary::-webkit-details-marker{display:none}
 .manage>summary::after{content:'▾'}.manage[open]>summary::after{content:'▴'}
+.card.done{opacity:.6}
+.preview{white-space:pre-line;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
