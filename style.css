@@ -22,3 +22,4 @@ dialog{width:min(92vw,34rem);max-height:80vh;border:1px solid var(--line);border
 dialog::backdrop{background:#0008}
 .card.last{border:2px solid var(--accent)}
 [hidden]{display:none!important}
+.sort{flex-wrap:nowrap}.sort select{margin:0;flex:1}.sort button{white-space:nowrap}
