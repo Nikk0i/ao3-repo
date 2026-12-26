@@ -23,7 +23,7 @@ const COLORS = [['wine','Wine'],['navy','Navy'],['forest','Forest'],['plum','Plu
 const known = name => COLORS.some(([k]) => k === name) ? name : 'wine';
 const iconFile = name => known(name) === 'wine' ? 'icon.png' : `icon-${known(name)}.png`;
 const THEMES = [['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark'], ['black', 'Black']];
-const PREFS = ['theme', 'accent', 'icon', 'size', 'leading', 'font', 'sort', 'reverse', 'home', 'story']; // saved in backups
+const PREFS = ['theme', 'accent', 'icon', 'size', 'leading', 'font', 'sort', 'reverse', 'home']; // saved in backups
 function applyLook() {
   const root = document.documentElement;
   root.dataset.theme = pref('theme', 'auto');
@@ -488,7 +488,6 @@ function settingsSheet() {
   };
   openSheet(el('h2', {}, 'Settings'),
     el('h2', {}, 'Home layout'), choice([['classic', 'Classic'], ['tidy', 'Tidy list']], pref('home', 'classic'), home),
-    el('h2', {}, 'Story page'), choice([['classic', 'Classic'], ['tabs', 'Tabs'], ['chapters', 'Chapters first']], pref('story', 'classic'), v => save('story', v)),
     el('h2', {}, 'Theme'), choice(THEMES, pref('theme', 'auto'), v => save('theme', v)),
     el('h2', {}, 'Color'), picker('accent', 'swatch', v => el('i', { className: 'dot ' + v })),
     el('h2', {}, 'App icon'), picker('icon', 'swatch', v => el('img', { src: iconFile(v), alt: '', width: 56, height: 56 })),
@@ -528,11 +527,7 @@ function cardTags(b) {
 }
 
 // Every tag, for the story page. Tapping a character marks or unmarks them as a main character.
-function storyTags(b, table) {
-  // The table version (used by the other layouts) has labels down the side and shorter names.
-  const show = n => table ? shortName(n) : n;
-  const ship = n => table ? shortShip(n) : n;
-  const label = (long, short) => table ? short : long;
+function storyTags(b) {
   const people = mainFirst(b).map(name => {
     const button = btn('', async () => {
       const on = !(b.main || []).includes(name);
@@ -543,23 +538,23 @@ function storyTags(b, table) {
     const paint = () => {
       const on = (b.main || []).includes(name);
       button.className = on ? 'chip main' : 'chip';
-      button.textContent = (on ? '★ ' : '') + show(name);
+      button.textContent = (on ? '★ ' : '') + shortName(name);
       button.ariaPressed = String(on);
     };
     paint();
     return button;
   });
   const chips = (names, f = x => x) => names.map(n => chip(f(n)));
-  return el('div', { className: table ? 'storytags table' : 'storytags' },
-    tagRow('Fandom', 'fandom', chips(b.tags.fandom, show)),
+  return el('div', { className: 'storytags' },
+    tagRow('Fandom', 'fandom', chips(b.tags.fandom, shortName)),
     tagRow('Series', 'series', (b.series || []).map(x => chip((x.part ? `Part ${x.part} of ` : '') + x.name))),
-    tagRow(label('Relationships', 'Bonds'), 'ship', chips(b.tags.relationship, ship)),
-    tagRow(label('Characters', 'Cast'), 'char', people),
+    tagRow('Bonds', 'ship', chips(b.tags.relationship, shortShip)),
+    tagRow('Cast', 'char', people),
     people.length ? el('div', { className: 'muted' }, 'Tap a character to mark them as a main character.') : null,
-    tagRow(label('Other tags', 'Tags'), 'other', chips(b.tags.freeform)),
+    tagRow('Tags', 'other', chips(b.tags.freeform)),
     tagRow('Rating', 'plain', chips(b.tags.rating)),
-    tagRow(label('Warnings', 'Warning'), 'plain', chips(b.tags.warning)),
-    tagRow(label('Category', 'Type'), 'plain', chips(b.tags.category)));
+    tagRow('Warning', 'plain', chips(b.tags.warning)),
+    tagRow('Type', 'plain', chips(b.tags.category)));
 }
 
 // "Yagi Toshinori | All Might" reads as "All Might"; fandoms lose the "(Anime & Manga)" part.
@@ -576,6 +571,7 @@ function progress(b, content, place) {
 }
 const openFrom = (b, from) => () => {
   back = { label: from === showLibrary ? 'Library' : 'Collection', go: from };
+  view = {}; // opening from a list starts on the About tab
   showBook(b.id);
 };
 function track(value) {
@@ -791,23 +787,21 @@ function pasteStory() {
 }
 
 /* ---------- book page ---------- */
-let view = {}; // which tab or part is open on the story page
+let view = {}; // which tab is open on the story page
 let shownStory; // the story on screen, as last read from storage
 
 async function showBook(id) {
   stopTracking();
   const [b, content, place, notes] = [await get('books', id), await get('content', id), await get('places', id), await all('notes')];
   const mine = notes.filter(n => n.bookId === id).sort((x, y) => x.ch - y.ch || x.para - y.para);
-  if (view.id !== id) view = { id, tab: 'About', part: null };
+  if (view.id !== id) view = { id, tab: 'About' };
   const story = shownStory = { id, b, content, place, mine };
-  const layout = { tabs: tabsPage, chapters: chaptersPage }[pref('story', 'classic')] || classicPage;
-  // replaceChildren prints "false" for a skipped item, so those are filtered out.
-  app.replaceChildren(...layout(story).filter(Boolean));
+  app.replaceChildren(...storyPage(story));
   scrollTo(0, 0);
   if (sheet.open && panel?.id === id) { const y = sheet.scrollTop; panel.open(); sheet.scrollTop = y; }
 }
 
-/* pieces shared by the three layouts */
+/* pieces of the page */
 const backRow = (...extra) => el('div', { className: 'topline' }, btn('‹ ' + back.label, back.go), extra);
 const statusRow = ({ id, b, place }) => el('div', { className: 'row' }, Object.entries(STATUS).map(([value, label]) =>
   btn(label, async () => { await setStatus(id, value); showBook(id); }, statusOf(b, place) === value ? 'tag on' : 'tag')));
@@ -820,7 +814,6 @@ const starRow = ({ id, b }) => el('div', { className: 'row rate' }, [1, 2, 3, 4,
   return star;
 }));
 const summaryText = ({ b }) => b.summary ? el('p', { className: 'summary' }, b.summary) : null;
-const resume = ({ id, place }, cls) => btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), cls);
 const otherActions = ({ id, b }) => [
   workURL(b.url) && el('a', { className: 'btn', href: workURL(b.url), target: '_blank', rel: 'noopener noreferrer' }, 'Open on AO3'),
   btn('Search this story', () => searchSheet(id))];
@@ -881,36 +874,16 @@ function storyParts({ content }) {
   return parts;
 }
 const chapterCount = story => storyParts(story).reduce((n, p) => n + p.rows.length, 0);
-const resumeWide = ({ id, b, content, place }) => btn(place ? `Continue chapter ${progress(b, content, place).number}` : 'Start reading',
+const resume = ({ id, b, content, place }) => btn(place ? `Continue chapter ${progress(b, content, place).number}` : 'Start reading',
   () => showReader(id, place?.ch || 0, place?.para || 0), 'primary wide');
 const metaLine = ({ b }) => el('div', { className: 'muted' }, [b.author, ...b.tags.fandom.slice(0, 1).map(shortName), ...b.tags.rating, ...b.tags.category,
   b.complete === true ? 'Complete' : b.complete === false ? 'In progress' : ''].filter(Boolean).join(' · '));
 
-function classicPage(story) {
-  const { id, b, content, place } = story;
-  return [
-    backRow(),
-    el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
-    statusRow(story), starRow(story), summaryText(story),
-    el('div', { className: 'row' }, resume(story, 'primary'), otherActions(story)),
-    el('details', { className: 'manage' }, el('summary', {}, 'Edit and manage'), el('div', { className: 'row' }, manageButtons(story))),
-    storyTags(b),
-    noteBox(story),
-    el('h2', {}, 'Chapters'),
-    ...content.chapters.map((c, i) => {
-      const last = place?.ch === i;
-      return el('div', { className: last ? 'card last' : 'card', onclick: () => showReader(id, i, last ? place.para : 0) },
-        c.title, last && el('div', { className: 'muted' }, 'Last opened'));
-    }),
-    el('h2', {}, 'Bookmarks and comments'),
-    ...bookmarkList(story)];
-}
-
-function tabsPage(story) {
+function storyPage(story) {
   const { b, content, place } = story;
   const stat = (value, label) => el('div', {}, el('b', {}, value), label);
   const panes = {
-    About: el('div', {}, statusRow(story), starRow(story), summaryText(story), storyTags(b, true), noteBox(story)),
+    About: el('div', {}, statusRow(story), starRow(story), summaryText(story), storyTags(b), noteBox(story)),
     Chapters: el('div', {}, content.chapters.map((c, i) => chapterRow(story, c, i))),
     Bookmarks: el('div', {}, bookmarkList(story)),
   };
@@ -925,56 +898,9 @@ function tabsPage(story) {
     backRow(moreButton(story)),
     el('h1', { className: 'serif' }, b.title), metaLine(story),
     el('div', { className: 'stats' }, stat(shortWords(b.words).replace(' words', ''), 'words'), stat(String(chapterCount(story)), 'chapters'), stat(progress(b, content, place).percent + '%', 'read')),
-    resumeWide(story),
+    resume(story),
     el('div', { className: 'subtabs' }, buttons),
     ...Object.values(panes)];
-}
-
-function chaptersPage(story) {
-  const { id, b, content, place } = story;
-  const details = () => storyPanel(id, 'About this story', () => {
-    const now = shownStory;
-    return [statusRow(now), starRow(now), summaryText(now), storyTags(now.b, true), noteBox(now), el('h2', {}, 'Bookmarks and comments'), ...bookmarkList(now)];
-  });
-  const people = mainFirst(b), mains = people.filter(n => (b.main || []).includes(n));
-  const shown = people.slice(0, Math.max(4, mains.length));
-  const circles = shown.map(name => {
-    const on = mains.includes(name);
-    const person = btn([el('i', {}, name.split('|')[0].trim().split(/\s+/).slice(0, 2).map(w => [...w][0]).join('').toUpperCase()),
-      el('span', {}, (on ? '★ ' : '') + shortName(name))], async () => {
-      b.main = on ? b.main.filter(n => n !== name) : [...(b.main || []), name];
-      await put('books', b); showBook(id);
-    }, on ? 'person main' : 'person');
-    person.ariaPressed = String(on);
-    return person;
-  });
-  if (people.length > shown.length) circles.push(btn([el('i', {}, '+' + (people.length - shown.length)), el('span', {}, 'More')], details, 'person'));
-
-  const parts = storyParts(story);
-  const current = Math.max(0, parts.findIndex(p => p.page === place?.ch || p.rows.includes(place?.ch)));
-  const groups = parts.map((p, n) => {
-    const rows = [...(p.page === null ? [] : [p.page]), ...p.rows].map(i => chapterRow(story, content.chapters[i], i));
-    if (!p.name) return el('div', {}, rows);
-    const done = statusOf(b, place) === 'finished' ? p.rows.length
-      : statusOf(b, place) === 'unread' ? 0 : p.rows.filter(i => place && i < place.ch).length;
-    const box = el('div', { className: 'partbody' }, rows);
-    const head = btn([el('span', {}, p.name), el('small', {}, `${done} of ${p.rows.length}`)], () => {
-      box.hidden = !box.hidden; head.ariaExpanded = String(!box.hidden); view.part = box.hidden ? -1 : n;
-    }, 'chline parthead');
-    box.hidden = n !== (view.part ?? current);
-    head.ariaExpanded = String(!box.hidden);
-    return el('div', {}, head, box);
-  });
-  return [
-    el('div', { className: 'docked' },
-      backRow(moreButton(story)),
-      el('h1', { className: 'serif' }, b.title), metaLine(story),
-      circles.length ? el('div', { className: 'circles' }, circles) : null,
-      btn('Summary, ships and tags', details, 'wide'),
-      ...groups),
-    el('div', { className: 'dock' },
-      el('div', { className: 'docktext muted' }, el('span', { className: 'oneline' }, content.chapters[place?.ch || 0].title), el('span', {}, progress(b, content, place).percent + '%')),
-      resumeWide(story))];
 }
 
 function editTags(b) {
