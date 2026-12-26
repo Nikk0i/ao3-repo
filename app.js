@@ -993,50 +993,99 @@ async function setMember(cid, bookId, inIt) {
   await put('collections', c);
 }
 
+const countText = n => n === 1 ? '1 story' : n + ' stories';
+const wordsIn = books => shortWords(books.reduce((n, b) => n + b.words, 0));
+// A collection's stories, in its own reading order.
+function membersOf(c, books) {
+  const byId = new Map(books.map(b => [b.id, b]));
+  return c.books.map(id => byId.get(id)).filter(Boolean);
+}
+function addButton(label, onclick) {
+  const b = btn('+', onclick, 'plus');
+  b.ariaLabel = label;
+  return b;
+}
+
 async function showCollections() {
   stopTracking();
   const list = byName(await all('collections'));
-  app.replaceChildren(header(), tabs('collections'),
-    el('div', { className: 'row' }, btn('New collection', () => openSheet(el('h2', {}, 'New collection'),
-      nameForm('Create', '', async name => {
-        const id = uid();
-        await put('collections', { id, name, books: [] });
-        sheet.close(); showCollection(id);
-      })), 'primary')),
-    ...list.map(c => el('div', { className: 'card', onclick: () => showCollection(c.id) },
-      el('h2', {}, c.name), el('div', { className: 'muted' }, c.books.length === 1 ? '1 story' : c.books.length + ' stories'))),
-    ...(list.length ? [] : [el('p', { className: 'muted' }, 'No collections yet.')]));
+  const books = await all('books');
+  const create = () => openSheet(el('h2', {}, 'New collection'),
+    nameForm('Create', '', async name => {
+      const id = uid();
+      await put('collections', { id, name, books: [] });
+      sheet.close(); showCollection(id);
+    }));
+  app.replaceChildren(header(addButton('New collection', create)), tabs('collections'),
+    ...list.map(c => {
+      const members = membersOf(c, books);
+      return btn([
+        el('span', { className: 'spines', ariaHidden: 'true' }, members.slice(0, 6).map((b, i) => el('i', { className: 'c' + i % 5 }))),
+        el('span', { className: 'collname' }, el('strong', { className: 'serif' }, c.name),
+          el('span', { className: 'muted' }, countText(members.length) + (members.length ? ' · ' + wordsIn(members) : ''))),
+        el('span', { className: 'muted', ariaHidden: 'true' }, '›')], () => showCollection(c.id), 'collrow');
+    }),
+    ...(list.length ? [] : [el('p', { className: 'muted' }, 'No collections yet. Tap + to make one.')]));
   scrollTo(0, 0);
 }
 
-async function showCollection(cid) {
+async function showCollection(cid, reordering = false) {
   stopTracking();
   const c = await get('collections', cid);
   if (!c) return showCollections();
   const books = sortBooks(await all('books'), SORTS[localStorage.getItem('sort')] ? localStorage.getItem('sort') : 'added', localStorage.getItem('reverse') === '1');
   const places = new Map((await all('places')).map(p => [p.id, p]));
-  const members = books.filter(b => c.books.includes(b.id));
-  app.replaceChildren(
-    el('div', { className: 'row' }, btn('‹ Collections', showCollections)),
-    el('h1', {}, c.name),
-    el('div', { className: 'row' },
-      btn('Add or remove stories', () => {
-        openSheet(el('h2', {}, 'Stories in this collection'),
-          books.length ? checkList(books.map(b => [b.title, c.books.includes(b.id), async on => {
-            await setMember(cid, b.id, on);
-            c.books = (await get('collections', cid)).books;
-          }])) : el('p', {}, 'Import a story first.'));
-        sheet.onclose = () => { sheet.onclose = null; showCollection(cid); };
-      }, 'primary'),
-      btn('Rename', () => openSheet(el('h2', {}, 'Rename collection'),
-        nameForm('Save', c.name, async name => { await put('collections', { ...c, name }); sheet.close(); showCollection(cid); }))),
-      btn('Delete', async () => {
-        if (!confirm(`Delete the collection "${c.name}"? The stories stay in your library.`)) return;
-        await del('collections', cid); showCollections();
-      })),
-    ...members.map(b => bookCard(b, places, () => showCollection(cid))),
-    ...(members.length ? [] : [el('p', { className: 'muted' }, 'Nothing here yet.')]));
-  scrollTo(0, 0);
+  const members = membersOf(c, books);
+  const finished = members.filter(b => statusOf(b, places.get(b.id)) === 'finished').length;
+
+  const rename = () => openSheet(el('h2', {}, 'Rename collection'),
+    nameForm('Save', c.name, async name => { await put('collections', { ...c, name }); sheet.close(); showCollection(cid); }));
+  const remove = async () => {
+    if (!confirm(`Delete the collection "${c.name}"? The stories stay in your library.`)) return;
+    await del('collections', cid); sheet.close(); showCollections();
+  };
+  const more = btn('⋯', () => openSheet(el('h2', {}, c.name),
+    el('div', { className: 'row' }, btn('Rename', rename), btn('Delete collection', remove))), 'plus');
+  more.ariaLabel = 'Rename or delete collection';
+  const choose = () => {
+    openSheet(el('h2', {}, 'Stories in this collection'),
+      books.length ? checkList(books.map(b => [b.title, c.books.includes(b.id), async on => {
+        await setMember(cid, b.id, on);
+        c.books = (await get('collections', cid)).books;
+      }])) : el('p', {}, 'Import a story first.'));
+    sheet.onclose = () => { sheet.onclose = null; showCollection(cid); };
+  };
+
+  const move = async (i, by) => {
+    const ids = members.map(b => b.id);
+    [ids[i], ids[i + by]] = [ids[i + by], ids[i]];
+    const fresh = await get('collections', cid);
+    await put('collections', { ...fresh, books: [...ids, ...fresh.books.filter(x => !ids.includes(x))] });
+    showCollection(cid, true);
+  };
+  const arrow = (i, by, symbol, way) => {
+    const b = btn(symbol, () => move(i, by), 'plus');
+    b.ariaLabel = `Move ${members[i].title} ${way}`;
+    b.disabled = !members[i + by];
+    return b;
+  };
+  const rows = reordering
+    ? members.map((b, i) => el('div', { className: 'card orderrow' }, el('strong', { className: 'num serif' }, i + 1),
+      el('h2', { className: 'serif' }, b.title), arrow(i, -1, '↑', 'up'), arrow(i, 1, '↓', 'down')))
+    : members.map(b => tidyCard(b, places, () => showCollection(cid)));
+
+  app.replaceChildren(...[
+    el('div', { className: 'topline' }, btn('‹ Collections', showCollections), more),
+    el('h1', { className: 'serif' }, c.name),
+    el('div', { className: 'muted' }, countText(members.length) + (members.length ? ' · ' + wordsIn(members) : '')),
+    members.length > 0 && el('div', { className: 'progress' }, track(Math.round(finished / members.length * 100)),
+      el('span', { className: 'muted' }, `${finished} of ${members.length} finished`)),
+    !reordering && el('div', { className: 'row' }, btn('+ Add or remove stories', choose, 'primary wide')),
+    members.length > 1 && el('div', { className: 'topline' }, el('h2', {}, 'Reading order'),
+      btn(reordering ? 'Done' : 'Reorder', () => showCollection(cid, !reordering), 'link')),
+    ...rows,
+    members.length === 0 && el('p', { className: 'muted' }, 'Nothing here yet.')].filter(Boolean));
+  if (!reordering) scrollTo(0, 0); // stay put while moving stories around
 }
 
 async function chooseCollections(b) {
@@ -1058,22 +1107,30 @@ async function showIdeas() {
   stopTracking();
   const ideas = (await all('ideas')).sort((a, b) => a.done - b.done || b.added - a.added);
   const list = el('div');
+  const pills = [['all', 'All'], ['write', 'To write'], ['find', 'To find']].map(([value, label]) => {
+    const pill = btn(label, () => { ideaFilter.kind = value; draw(); }, 'pill');
+    pill.dataset.value = value;
+    return pill;
+  });
+  const card = i => {
+    const tags = (i.tags || '').split(',').map(t => t.trim()).filter(Boolean);
+    return el('div', { className: i.done ? 'card tidy idea done' : 'card tidy idea', onclick: () => ideaSheet(i) },
+      el('div', { className: 'kind ' + i.kind }, (i.kind === 'write' ? 'To write' : 'To find') + (i.done ? (i.kind === 'write' ? ' · ✓ Written' : ' · ✓ Found') : '')),
+      el('h2', {}, i.title || 'Untitled idea'),
+      i.text ? el('div', { className: 'preview muted' }, i.text) : null,
+      tags.length ? el('div', { className: 'chips' }, tags.map(t => el('span', { className: 'chip' }, t))) : null);
+  };
   const draw = () => {
     const q = ideaFilter.q.toLowerCase();
     const shown = ideas.filter(i => (ideaFilter.kind === 'all' || i.kind === ideaFilter.kind) &&
       (!q || [i.title, i.text, i.tags].join(' ').toLowerCase().includes(q)));
-    list.replaceChildren(...shown.map(i => el('div', { className: i.done ? 'card done' : 'card', onclick: () => ideaSheet(i) },
-      el('h2', {}, i.title || 'Untitled idea'),
-      el('span', { className: 'status' }, KIND_OF_IDEA[i.kind] + (i.done ? (i.kind === 'write' ? ' · ✓ Written' : ' · ✓ Found') : '')),
-      i.text ? el('div', { className: 'preview' }, i.text) : null,
-      i.tags ? el('div', { className: 'muted' }, i.tags) : null)));
-    if (!shown.length) list.append(el('p', { className: 'muted' }, ideas.length ? 'No ideas match.' : 'No ideas yet.'));
+    pills.forEach(x => { x.ariaPressed = String(x.dataset.value === ideaFilter.kind); });
+    list.replaceChildren(...shown.map(card));
+    if (!shown.length) list.append(el('p', { className: 'muted' }, ideas.length ? 'No ideas match.' : 'No ideas yet. Tap + to add one.'));
   };
-  app.replaceChildren(header(), tabs('ideas'),
-    el('div', { className: 'row' }, btn('New idea', () => ideaSheet(), 'primary')),
-    choice([['all', 'All'], ['write', 'To write'], ['find', 'To find']], ideaFilter.kind, v => { ideaFilter.kind = v; draw(); }),
-    el('input', { type: 'search', placeholder: 'Search ideas', value: ideaFilter.q, oninput: e => { ideaFilter.q = e.target.value; draw(); } }),
-    list);
+  const search = el('input', { type: 'search', placeholder: 'Search ideas', ariaLabel: 'Search ideas', value: ideaFilter.q, oninput: e => { ideaFilter.q = e.target.value; draw(); } });
+  app.replaceChildren(header(addButton('New idea', () => ideaSheet())), tabs('ideas'),
+    el('div', { className: 'findrow' }, search), el('div', { className: 'pills' }, pills), list);
   draw();
 }
 

@@ -111,3 +111,18 @@ details ol{padding-left:1.3em}
 .chline small{white-space:nowrap;opacity:.75}.chline.here{color:var(--accent);font-weight:700}
 .storytags .tagrow{display:grid;grid-template-columns:68px minmax(0,1fr);gap:10px}
 .storytags .taglabel{margin:0;padding-top:5px}
+/* collections and ideas */
+.collrow{width:100%;gap:14px;margin:10px 0;padding:14px;border-radius:16px;text-align:left}
+.spines{display:flex;align-items:flex-end;gap:3px;width:96px;height:64px;flex:none;padding:0 4px;border-bottom:4px solid var(--line)}
+.spines i{width:12px;height:60px;border-radius:3px}.spines i:nth-child(2n){height:50px}.spines i:nth-child(3n){height:55px}
+.c0{background:#a33a48}.c1{background:#3d6291}.c2{background:#3f7a5c}.c3{background:#74527d}.c4{background:#a8853a}
+.collname{flex:1;min-width:0;display:flex;flex-direction:column;overflow-wrap:anywhere}.collname strong{font-size:1.15rem}
+.topline h2{margin:0}
+button.link{border:0;background:none;color:var(--accent);padding:0 4px}
+button:disabled{opacity:.3}
+.orderrow{display:flex;align-items:center;gap:8px}
+.orderrow h2{flex:1;min-width:0;margin:0;font-size:1.05rem;color:var(--fg);overflow-wrap:anywhere}
+.num{min-width:1.4em;font-size:1.2rem;color:var(--accent)}
+.kind{font-size:.72rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--accent)}
+.kind.find{color:color-mix(in srgb,#2f6fc4 70%,var(--fg))}
+.idea .preview{margin:4px 0}.idea .chips{margin-top:8px}
