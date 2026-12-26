@@ -1,4 +1,4 @@
-const CACHE = 'shelf-v15';
+const CACHE = 'shelf-v16';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.png',
   'icon-navy.png', 'icon-forest.png', 'icon-plum.png', 'icon-slate.png', 'icon-rose.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));

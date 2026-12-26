@@ -97,6 +97,7 @@ const btn = (label, onclick, cls = '') => el('button', { type: 'button', onclick
 let panel = null; // the story pop-up to redraw, if one is showing
 function openSheet(...kids) {
   panel = null;
+  sheet.className = ''; // the filter pop-up adds its own look
   const x = btn('✕', () => sheet.close(), 'x');
   x.ariaLabel = 'Close';
   sheet.replaceChildren(el('div', { className: 'xbar' }, x), ...kids.flat());
@@ -662,17 +663,7 @@ async function showLibrary() {
   });
   const draw = () => {
     for (const x of pills) x.ariaPressed = String(x.dataset.value ? filter.status.size === 1 && filter.status.has(x.dataset.value) : !filter.status.size);
-    const q = filter.q.toLowerCase();
-    const shown = books.filter(b => {
-      if (filter.source !== 'all' && sourceOf(b) !== filter.source) return false;
-      if (filter.status.size && !filter.status.has(statusOf(b, places.get(b.id)))) return false;
-      const [, min, max] = LENGTHS[filter.length];
-      if (b.words < min || b.words >= max) return false;
-      if (filter.done !== 'any' && b.complete !== (filter.done === 'yes')) return false;
-      const tags = bookTags(b);
-      for (const [key, mode] of filter.tags) if (tags.includes(key) !== (mode === 'on')) return false;
-      return !q || [b.title, b.author, b.summary, seriesText(b), b.note || '', ...tags].join(' ').toLowerCase().includes(q);
-    });
+    const shown = books.filter(b => matches(b, places));
     const sorted = sortBooks(shown, sort.value, localStorage.getItem('reverse') === '1');
     const card = b => bookCard(b, places, showLibrary);
     const pinned = sorted.filter(b => b.pinned), rest = sorted.filter(b => !b.pinned);
@@ -694,8 +685,7 @@ async function showLibrary() {
   plus.ariaLabel = 'Add stories';
   // The add buttons open below the tabs, so the header and tabs never move.
   const filterButton = () => btn(activeFilters() ? `Filter (${activeFilters()})` : tidy ? 'Sort & filter' : 'Filter',
-    () => filterSheet(books, tidy && [el('h2', {}, 'Sort'), el('div', { className: 'row sort' }, sort, flip),
-      el('div', { className: 'row' }, btn('Search inside stories', () => searchSheet()), btn('Back up', backup))]));
+    () => filterSheet(books, places, tidy));
   // Nodes that aren't there are filtered out, or they would print as "null".
   app.replaceChildren(...(tidy
     ? [header(plus), tabs('library'), adding, picker, folder, banner,
@@ -706,6 +696,17 @@ async function showLibrary() {
   draw();
 }
 
+function matches(b, places) {
+  if (filter.source !== 'all' && sourceOf(b) !== filter.source) return false;
+  if (filter.status.size && !filter.status.has(statusOf(b, places.get(b.id)))) return false;
+  const [, min, max] = LENGTHS[filter.length];
+  if (b.words < min || b.words >= max) return false;
+  if (filter.done !== 'any' && b.complete !== (filter.done === 'yes')) return false;
+  const tags = bookTags(b);
+  for (const [key, mode] of filter.tags) if (tags.includes(key) !== (mode === 'on')) return false;
+  const q = filter.q.toLowerCase();
+  return !q || [b.title, b.author, b.summary, seriesText(b), b.note || '', ...tags].join(' ').toLowerCase().includes(q);
+}
 const activeFilters = () => filter.tags.size + filter.status.size +
   [filter.source !== 'all', filter.length !== 'any', filter.done !== 'any'].filter(Boolean).length;
 // A row of buttons where exactly one is selected.
@@ -720,55 +721,135 @@ function choice(options, current, onPick) {
   return el('div', { className: 'row' }, buttons);
 }
 
-function filterSheet(books, extra) {
-  const statuses = Object.entries(STATUS).map(([value, label]) => {
-    const b = btn(label, () => {
-      if (!filter.status.delete(value)) filter.status.add(value);
-      b.classList.toggle('on', filter.status.has(value));
-      showLibrary();
-    }, filter.status.has(value) ? 'tag on' : 'tag');
-    return b;
-  });
-  const pick = key => value => { filter[key] = value; showLibrary(); };
-  const basics = [
-    el('h2', {}, 'Status'), el('div', { className: 'row' }, statuses),
-    el('h2', {}, 'Word count'), choice(Object.entries(LENGTHS).map(([k, v]) => [k, v[0]]), filter.length, pick('length')),
-    el('h2', {}, 'Completion'), choice(Object.entries(DONE), filter.done, pick('done')),
-    el('h2', {}, 'Source'), choice([['all', 'All'], ['ao3', 'AO3'], ['other', 'Other uploads']], filter.source, pick('source')),
-  ];
-  const sections = KINDS.map(([kind, label]) => {
-    const names = [...new Set(books.flatMap(b => b.tags[kind]))].sort((a, b) => a.localeCompare(b));
-    if (!names.length) return null;
-    const buttons = names.map(n => {
-      const key = kind + '|' + n;
-      const b = btn(n, () => {
-        const mode = filter.tags.get(key);
-        if (!mode) filter.tags.set(key, 'on'); else if (mode === 'on') filter.tags.set(key, 'off'); else filter.tags.delete(key);
-        b.className = 'tag ' + (filter.tags.get(key) || '');
-        showLibrary();
-      }, 'tag ' + (filter.tags.get(key) || ''));
+// The tabs along the bottom of the filter pop-up: a kind of tag each, after the basics.
+const FILTER_TABS = [['filters', 'Filters'], ['fandom', 'Fandom'], ['relationship', 'Ships'], ['character', 'People'], ['freeform', 'Tags']];
+let filterTab = 'filters';
+
+// Every tag of one kind. Long AO3 names are shortened, unless two would then look the same.
+function tagList(books, kind) {
+  const short = { fandom: shortName, relationship: shortShip, character: shortName }[kind] || (n => n);
+  const names = [...new Set(books.flatMap(b => b.tags[kind]))];
+  const uses = new Map();
+  for (const n of names) uses.set(short(n), (uses.get(short(n)) || 0) + 1);
+  return names.map(name => ({ key: kind + '|' + name, name, label: uses.get(short(name)) > 1 ? name : short(name) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+// In the tidy layout this also holds sorting, search inside stories and backup.
+function filterSheet(books, places, tidy) {
+  const labels = new Map(KINDS.flatMap(([kind]) => tagList(books, kind).map(t => [t.key, t.label])));
+  const picked = prefix => [...filter.tags.keys()].filter(k => k.startsWith(prefix + '|')).length;
+  const basicCount = () => filter.status.size + [filter.source !== 'all', filter.length !== 'any', filter.done !== 'any'].filter(Boolean).length +
+    picked('rating') + picked('warning') + picked('category');
+  let painters = []; // each keeps one button on the open tab up to date
+  const strip = el('div', { className: 'pills fstrip' });
+  const body = el('div', { className: 'fbody' });
+  const show = btn('', () => sheet.close(), 'primary');
+  const nav = el('nav', { className: 'ftabs', ariaLabel: 'Filter sections' });
+
+  const paint = () => {
+    painters.forEach(p => p());
+    const chosen = [
+      ...[...filter.status].map(v => [STATUS[v].slice(2), () => filter.status.delete(v)]),
+      ...(filter.length !== 'any' ? [[LENGTHS[filter.length][0], () => { filter.length = 'any'; }]] : []),
+      ...(filter.done !== 'any' ? [[DONE[filter.done], () => { filter.done = 'any'; }]] : []),
+      ...(filter.source !== 'all' ? [[filter.source === 'ao3' ? 'AO3' : 'Other uploads', () => { filter.source = 'all'; }]] : []),
+      ...[...filter.tags].map(([key, mode]) => [(mode === 'off' ? 'Not ' : '') + (labels.get(key) || key.slice(key.indexOf('|') + 1)), () => filter.tags.delete(key)]),
+    ];
+    strip.replaceChildren(...chosen.map(([label, undo]) => {
+      const b = btn(label + ' ✕', () => { undo(); changed(); }, 'pill');
+      b.ariaLabel = 'Remove ' + label;
       return b;
-    });
-    return { box: el('section', {}, el('h2', {}, label), el('div', { className: 'row' }, buttons)), buttons };
-  }).filter(Boolean);
-  const none = el('p', { className: 'muted', hidden: true }, 'No tags match.');
-  const search = el('input', { type: 'search', placeholder: 'Search tags', oninput: () => {
-    const q = search.value.trim().toLowerCase();
-    let any = false;
-    for (const { box, buttons } of sections) {
-      for (const b of buttons) b.hidden = !b.textContent.toLowerCase().includes(q);
-      box.hidden = buttons.every(b => b.hidden);
-      any = any || !box.hidden;
-    }
-    none.hidden = any;
-  } });
-  openSheet(el('h2', {}, 'Filter'), extra || [], basics,
-    el('h2', {}, 'Tags'), el('p', { className: 'muted' }, 'Tap once to include, twice to exclude, three times to clear.'),
-    sections.length ? [search, none, ...sections.map(x => x.box)] : el('p', {}, 'No tags yet.'),
-    btn('Clear all', () => {
-      filter.tags.clear(); filter.status.clear(); filter.source = 'all'; filter.length = filter.done = 'any';
-      showLibrary(); filterSheet(books, extra);
     }));
+    strip.hidden = !chosen.length;
+    [...nav.children].forEach((b, i) => {
+      const key = FILTER_TABS[i][0];
+      b.classList.toggle('on', key === filterTab);
+      b.ariaPressed = String(key === filterTab);
+      b.lastChild.textContent = (key === 'filters' ? basicCount() : picked(key)) || '';
+    });
+    const count = books.filter(b => matches(b, places)).length;
+    show.textContent = `Show ${count} ${count === 1 ? 'story' : 'stories'}`;
+  };
+  const changed = () => { paint(); showLibrary(); };
+
+  // A button that shows, and changes, one choice.
+  const chip = (label, isOn, toggle, cls = 'pill') => {
+    const b = btn(label, () => { toggle(); changed(); }, cls);
+    painters.push(() => { b.ariaPressed = String(isOn()); });
+    return b;
+  };
+  // Tags go round: include, exclude, off.
+  const tagChip = t => {
+    const b = btn('', () => {
+      const mode = filter.tags.get(t.key);
+      if (!mode) filter.tags.set(t.key, 'on'); else if (mode === 'on') filter.tags.set(t.key, 'off'); else filter.tags.delete(t.key);
+      changed();
+    }, 'pill');
+    painters.push(() => {
+      const mode = filter.tags.get(t.key);
+      b.textContent = (mode === 'on' ? '✓ ' : mode === 'off' ? '✕ ' : '') + t.label;
+      b.className = mode ? 'pill tag' + mode : 'pill';
+      b.ariaPressed = String(!!mode);
+    });
+    return b;
+  };
+  const section = (title, ...kids) => el('section', {}, el('h3', {}, title), kids);
+  const wrap = kids => el('div', { className: 'chipwrap' }, kids);
+  const segments = (key, options) => el('div', { className: 'seg' },
+    options.map(([value, label]) => chip(label, () => filter[key] === value, () => { filter[key] = value; }, '')));
+
+  const sortRow = () => {
+    const sort = el('select', { ariaLabel: 'Sort by', onchange: () => {
+      localStorage.setItem('sort', sort.value); localStorage.removeItem('reverse'); changed();
+    } }, Object.entries(SORTS).map(([value, label]) => el('option', { value }, label)));
+    sort.value = SORTS[localStorage.getItem('sort')] ? localStorage.getItem('sort') : 'added';
+    const flip = chip('⇅ Reverse', () => localStorage.getItem('reverse') === '1',
+      () => localStorage.setItem('reverse', localStorage.getItem('reverse') === '1' ? '0' : '1'));
+    return section('Sort by', el('div', { className: 'row' }, sort, flip));
+  };
+  const basics = () => [
+    tidy && sortRow(),
+    section('Status', wrap(Object.entries(STATUS).map(([value, label]) => chip(label.slice(2), () => filter.status.has(value),
+      () => { if (!filter.status.delete(value)) filter.status.add(value); })))),
+    section('Word count', wrap(Object.entries(LENGTHS).map(([value, [label]]) => chip(label, () => filter.length === value, () => { filter.length = value; })))),
+    section('Completion', segments('done', Object.entries(DONE))),
+    section('Source', segments('source', [['all', 'All'], ['ao3', 'AO3'], ['other', 'Other uploads']])),
+    ...[['rating', 'Rating'], ['warning', 'Warnings'], ['category', 'Category']].map(([kind, title]) => {
+      const tags = tagList(books, kind);
+      return tags.length > 0 && section(title, wrap(tags.map(tagChip)));
+    }),
+    tidy && el('div', { className: 'tools' }, btn('Search inside stories', () => searchSheet()), btn('Back up', backup)),
+  ];
+  const tagsOf = (kind, title) => {
+    const tags = tagList(books, kind);
+    if (!tags.length) return [el('p', { className: 'muted' }, 'No tags yet.')];
+    const chips = tags.map(tagChip);
+    const none = el('p', { className: 'muted', hidden: true }, 'No matches.');
+    const hint = 'Search ' + title.toLowerCase();
+    const search = el('input', { type: 'search', placeholder: hint, ariaLabel: hint, oninput: () => {
+      const q = search.value.trim().toLowerCase();
+      chips.forEach((b, i) => { b.hidden = !(tags[i].label + ' ' + tags[i].name).toLowerCase().includes(q); });
+      none.hidden = chips.some(b => !b.hidden);
+    } });
+    return [search, el('div', { className: 'muted' }, 'Tap once to include, twice to exclude, again to clear.'), wrap(chips), none];
+  };
+  const open = () => {
+    painters = [];
+    const [key, title] = FILTER_TABS.find(t => t[0] === filterTab);
+    body.replaceChildren(...(key === 'filters' ? basics() : tagsOf(key, title)).filter(Boolean));
+    body.scrollTop = 0;
+    paint();
+  };
+  nav.append(...FILTER_TABS.map(([key, title]) => btn([el('span', {}, title), el('small', {})], () => { filterTab = key; open(); })));
+
+  openSheet(el('h2', {}, tidy ? 'Sort & filter' : 'Filter'), strip, body,
+    el('div', { className: 'ffoot' }, btn('Clear all', () => {
+      filter.tags.clear(); filter.status.clear(); filter.source = 'all'; filter.length = filter.done = 'any';
+      changed();
+    }), show), nav);
+  sheet.className = 'filter';
+  open();
 }
 
 function pasteStory() {
