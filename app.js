@@ -161,7 +161,7 @@ function parseHTML(source, name) {
   book.author = text(doc.querySelector('.byline a, a[rel=author]')) || text(doc.querySelector('.byline')).replace(/^by /i, '');
   if (!root) {
     book.chapters.push({ title: book.title, html: cleanHTML(doc.body) });
-    return book;
+    return isAO3 ? book : applyLabels(book);
   }
   // Multi-chapter downloads alternate heading blocks (.meta) and text blocks (.userstuff).
   let current = null, pending = '';
@@ -176,6 +176,60 @@ function parseHTML(source, name) {
     }
   }
   if (!book.chapters.length) book.chapters.push({ title: book.title, html: cleanHTML(root) });
+  return isAO3 ? book : applyLabels(book);
+}
+
+/* ---------- tags written as labeled lines (the format of stories written with Claude) ---------- */
+// For example "Rating: Teen And Up Audiences" or "Characters: Name, Name".
+function readLabels(chapter) {
+  const body = new DOMParser().parseFromString(chapter.html, 'text/html').body;
+  const tagsPage = /^(tags|story info|info)$/i.test(text(body.querySelector('h1, h2, h3')) || chapter.title);
+  const meta = { tags: emptyTags(), summary: [], series: [], complete: null };
+  let kinds = 0, other = 0, inSummary = false;
+  const blocks = [...body.querySelectorAll('p, li')];
+  const lines = (blocks.length ? blocks : [body]).flatMap(p => p.innerHTML.split(/<br\s*\/?>/i))
+    .map(h => text(new DOMParser().parseFromString(h, 'text/html').body)).filter(Boolean);
+  for (const line of lines) {
+    const m = line.match(/^(rating|archive warnings?|category|categories|fandoms?|relationships?|characters?|additional tags|language|series|stats|summary)\s*:\s*(.*)$/i);
+    if (!m) {
+      if (inSummary && tagsPage) meta.summary.push(line); else other++;
+      continue;
+    }
+    const label = m[1].toLowerCase().replace(/^categories$/, 'category').replace(/s$/, ''), value = m[2].trim();
+    inSummary = label === 'summary';
+    const kind = KINDS.find(([, l]) => l.toLowerCase().replace(/s$/, '') === label);
+    if (kind) {
+      kinds++;
+      meta.tags[kind[0]] = value.split(',').map(v => v.trim()).filter(Boolean);
+    } else if (label === 'summary' && value) meta.summary.push(value);
+    else if (label === 'stat') {
+      const c = value.match(/Chapters:\s*(\d+)\s*\/\s*(\d+|\?)/i);
+      if (c) meta.complete = c[1] === c[2];
+    } else if (label === 'serie') {
+      const part = value.match(/^Part\s+(\d+)\s+of\s+(.+)$/i);
+      if (value) meta.series.push(part ? { name: part[2], part: Number(part[1]) } : { name: value, part: null });
+    }
+  }
+  // Three or more tag labels, so an ordinary sentence with a colon isn't mistaken for tags.
+  return kinds >= 3 ? { ...meta, summary: meta.summary.join('\n\n'), onlyTags: !other } : null;
+}
+
+function applyLabels(book) {
+  for (let i = 0; i < Math.min(3, book.chapters.length); i++) {
+    const found = readLabels(book.chapters[i]);
+    if (!found) continue;
+    Object.assign(book, { labeled: true, tags: found.tags, summary: found.summary || book.summary,
+      series: found.series.length ? found.series : book.series, complete: found.complete ?? book.complete });
+    // A page that only holds tags isn't a chapter, and neither is a title or contents page before it.
+    const isFrontPage = c => {
+      const body = new DOMParser().parseFromString(c.html, 'text/html').body;
+      const listed = [...body.querySelectorAll('li')].filter(li => !li.parentElement.closest('li')).map(text).join('').length;
+      return text(body).split(' ').length < 20 || listed > text(body).length * 0.7; // title page or contents list
+    };
+    if (found.onlyTags && book.chapters.length > i + 1 && book.chapters.slice(0, i).every(isFrontPage))
+      book.front = book.chapters.splice(0, i + 1);
+    break;
+  }
   return book;
 }
 
@@ -231,6 +285,9 @@ async function parseEPUB(buffer, name) {
   if (!isAO3) book.tags.freeform = [...new Set(dc('subject'))];
   if (!book.summary && dc('description')[0]) book.summary = text(new DOMParser().parseFromString(dc('description')[0], 'text/html').body);
   if (!book.chapters.length) throw new Error('No readable text found in this EPUB.');
+  if (isAO3) return book;
+  applyLabels(book);
+  if (book.labeled) book.subjects = dc('subject');
   return book;
 }
 
@@ -244,15 +301,50 @@ function findExisting(shelf, book, words) {
   const low = v => v.toLowerCase();
   return shelf.find(o => book.url && o.url === book.url) ||
     shelf.find(o => !(book.url && o.url) && low(o.title) === low(book.title) && low(o.author) === low(book.author) &&
-      (book.author || (o.srcWords ?? o.words) === words));
+      (book.author || (o.srcWords ?? o.words) === words)) ||
+    // Stories with no author: match updated versions by title and fandom.
+    shelf.find(o => book.labeled && o.labeled && !book.author && !o.author && low(o.title) === low(book.title) &&
+      o.tags.fandom.join() === book.tags.fandom.join()) ||
+    // Copies imported before tag pages were read still count the tag and title pages as chapters.
+    shelf.find(o => book.front && !o.labeled && low(o.title) === low(book.title) && low(o.author) === low(book.author) &&
+      (o.srcCount ?? o.count) === book.chapters.length + book.front.length &&
+      (o.srcWords ?? o.words) === words + countWords({ chapters: book.front }));
+}
+const union = (a, b) => [...new Set([...a, ...b])];
+
+// Gives an older copy its proper tags and takes out its tag and title pages.
+async function upgradeCopy(old, book) {
+  const gone = new Set(old.removed);
+  let pages = 0, pageWords = 0;
+  for (const page of book.front || []) {
+    const mark = fingerprint(page.html);
+    const { chapters } = await get('content', old.id);
+    const i = chapters.findIndex(c => fingerprint(c.html) === mark);
+    if (i >= 0 && chapters.length > 1) await removeChapter(old.id, i);
+    else if (!gone.has(mark)) continue;
+    pages++; pageWords += countWords({ chapters: [page] });
+  }
+  const { chapters } = await get('content', old.id);
+  const dumped = new Set(book.subjects); // earlier imports put every EPUB subject under Additional Tags
+  return { ...old, labeled: true, count: chapters.length, words: countWords({ chapters }),
+    srcCount: (old.srcCount ?? old.count) - pages, srcWords: (old.srcWords ?? old.words) - pageWords,
+    summary: old.summaryEdited ? old.summary : book.summary || old.summary,
+    tags: Object.fromEntries(KINDS.map(([k]) =>
+      [k, union(k === 'freeform' ? old.tags[k].filter(t => !dumped.has(t)) : old.tags[k], book.tags[k])])) };
 }
 
 // With a "shelf" list, a book that's already there is updated or skipped instead of copied.
 async function saveBook(book, shelf) {
   const words = countWords(book);
-  const { chapters, ...meta } = book;
-  const old = shelf && findExisting(shelf, book, words);
+  const { chapters, front, subjects, ...meta } = book;
+  let old = shelf && findExisting(shelf, book, words);
   if (old) {
+    let upgraded = false;
+    if (book.labeled && !old.labeled) {
+      const better = await upgradeCopy(old, book);
+      shelf[shelf.indexOf(old)] = old = better;
+      upgraded = true;
+    }
     const next = { ...old };
     if (!next.url && meta.url) next.url = meta.url;
     if (!next.series?.length && meta.series?.length) next.series = meta.series;
@@ -274,7 +366,7 @@ async function saveBook(book, shelf) {
     }
     await put('books', next);
     shelf[shelf.indexOf(old)] = next;
-    return { id: old.id, result: newer ? 'updated' : 'skipped' };
+    return { id: old.id, result: newer || upgraded ? 'updated' : 'skipped' };
   }
   const id = uid();
   const saved = { ...meta, id, words, count: chapters.length, added: Date.now() };
@@ -298,7 +390,7 @@ async function importFiles(files, fromFolder) {
       else if (/\.html?$/i.test(f.name)) await save(parseHTML(await f.text(), f.name));
       else if (/\.(txt|md)$/i.test(f.name)) {
         const title = f.name.replace(/\.[^.]+$/, '');
-        await save({ title, author: '', summary: '', source: 'other', series: [], tags: emptyTags(), chapters: [{ title, html: textToHTML(await f.text()) }] });
+        await save(applyLabels({ title, author: '', summary: '', source: 'other', series: [], tags: emptyTags(), chapters: [{ title, html: textToHTML(await f.text()) }] }));
       } else throw new Error('Use an EPUB, HTML, TXT or MD file (AO3 offers EPUB and HTML).');
     } catch (e) { failed.push(f.name + ': ' + e.message); }
   }
@@ -474,7 +566,7 @@ function pasteStory() {
       const m = part.match(/^##\s+(.*)\n?/);
       return { title: m ? m[1].trim() : name, html: textToHTML(m ? part.slice(m[0].length) : part) };
     });
-    const { id } = await saveBook({ title: name, author: author.value.trim(), summary: '', source: 'other', series: [], tags: emptyTags(), chapters });
+    const { id } = await saveBook(applyLabels({ title: name, author: author.value.trim(), summary: '', source: 'other', series: [], tags: emptyTags(), chapters }));
     sheet.close(); showBook(id);
   }, 'primary'));
 }
@@ -571,14 +663,19 @@ function fingerprint(html) {
   return t.length + ':' + h;
 }
 async function deleteChapter(id, i) {
-  const b = await get('books', id), content = await get('content', id);
+  const b = await get('books', id);
   b.srcCount ??= b.count; b.srcWords ??= b.words; // size of the file as imported
-  const [gone] = content.chapters.splice(i, 1);
+  const gone = await removeChapter(id, i);
+  const content = await get('content', id);
   b.removed = [...(b.removed || []), fingerprint(gone.html)];
   b.count = content.chapters.length;
   b.words = countWords(content);
-  await put('content', content);
   await put('books', b);
+}
+async function removeChapter(id, i) {
+  const content = await get('content', id);
+  const [gone] = content.chapters.splice(i, 1);
+  await put('content', content);
   // Later chapters move up one, so bookmarks and your place move with them.
   for (const n of await all('notes')) {
     if (n.bookId !== id || n.ch < i) continue;
@@ -586,7 +683,8 @@ async function deleteChapter(id, i) {
   }
   const place = await get('places', id);
   if (place && place.ch > i) await put('places', { ...place, ch: place.ch - 1 });
-  else if (place && place.ch === i) await put('places', { id, ch: Math.min(i, b.count - 1), para: 0 });
+  else if (place && place.ch === i) await put('places', { id, ch: Math.min(i, content.chapters.length - 1), para: 0 });
+  return gone;
 }
 async function chapterSheet(id) {
   const { chapters } = await get('content', id);
