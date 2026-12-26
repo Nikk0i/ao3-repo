@@ -25,14 +25,15 @@ function sortBooks(books, key, reverse) {
 
 /* ---------- storage ---------- */
 let db;
+const STORES = ['books', 'content', 'places', 'notes', 'collections'];
 function openDB() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('shelf', 1);
+    const r = indexedDB.open('shelf', 2);
     r.onupgradeneeded = () => {
-      for (const s of ['books', 'content', 'places']) r.result.createObjectStore(s, { keyPath: 'id' });
-      r.result.createObjectStore('notes', { keyPath: 'id' });
+      for (const s of STORES) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s, { keyPath: 'id' });
     };
-    r.onsuccess = () => res(r.result);
+    r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); res(r.result); };
+    r.onblocked = () => { app.textContent = 'Close any other open copies of Shelf, then reopen it.'; };
     r.onerror = () => rej(r.error);
   });
 }
@@ -60,7 +61,9 @@ function el(tag, props, ...kids) {
 }
 const btn = (label, onclick, cls = '') => el('button', { type: 'button', onclick, className: cls }, label);
 function openSheet(...kids) {
-  sheet.replaceChildren(...kids.flat(), el('div', { className: 'row' }, btn('Close', () => sheet.close())));
+  const x = btn('✕', () => sheet.close(), 'x');
+  x.ariaLabel = 'Close';
+  sheet.replaceChildren(el('div', { className: 'xbar' }, x), ...kids.flat());
   if (!sheet.open) sheet.showModal();
 }
 
@@ -266,18 +269,36 @@ async function shareFile(name, data, type) {
 }
 async function backup() {
   const data = { app: 'shelf', version: 1 };
-  for (const s of ['books', 'content', 'places', 'notes']) data[s] = await all(s);
+  for (const s of STORES) data[s] = await all(s);
   await shareFile('shelf-backup.json', JSON.stringify(data), 'application/json');
 }
 async function restore(data) {
   if (data.app !== 'shelf') throw new Error('This is not a Shelf backup.');
   for (const c of data.content) c.chapters = c.chapters.map(ch => ({
     title: String(ch.title), html: cleanHTML(new DOMParser().parseFromString(ch.html, 'text/html').body) }));
-  for (const s of ['books', 'content', 'places', 'notes']) for (const v of data[s]) await put(s, v);
+  for (const s of STORES) for (const v of data[s] || []) await put(s, v); // older backups have no collections
 }
 
 /* ---------- library ---------- */
 const bookTags = b => KINDS.flatMap(([k]) => b.tags[k].map(t => k + '|' + t));
+
+let addOpen = false;
+let back = { label: 'Library', go: () => showLibrary() }; // where the book page returns to
+
+function bookCard(b, places, from) {
+  return el('div', { className: 'card', onclick: () => {
+    back = { label: from === showLibrary ? 'Library' : 'Collection', go: from };
+    showBook(b.id);
+  } },
+    el('h2', {}, b.title),
+    el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words'].filter(Boolean).join(' · ')),
+    el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')),
+    b.series?.length > 0 && el('div', { className: 'muted' }, seriesText(b)),
+    places.has(b.id) && el('div', {}, `Last opened: chapter ${places.get(b.id).ch + 1} of ${b.count}`));
+}
+const tabs = active => el('div', { className: 'tabs' },
+  btn('Library', showLibrary, active === 'library' ? 'on' : ''),
+  btn('Collections', showCollections, active === 'collections' ? 'on' : ''));
 
 async function showLibrary() {
   history.replaceState(null, '', '#');
@@ -294,12 +315,7 @@ async function showLibrary() {
       return !q || [b.title, b.author, b.summary, seriesText(b), ...tags].join(' ').toLowerCase().includes(q);
     });
     const sorted = sortBooks(shown, sort.value, localStorage.getItem('reverse') === '1');
-    const card = b => el('div', { className: 'card', onclick: () => showBook(b.id) },
-      el('h2', {}, b.title),
-      el('div', { className: 'muted' }, [b.author, b.words.toLocaleString() + ' words'].filter(Boolean).join(' · ')),
-      el('div', { className: 'muted' }, ['fandom', 'relationship'].flatMap(k => b.tags[k]).join(', ')),
-      b.series?.length > 0 && el('div', { className: 'muted' }, seriesText(b)),
-      places.has(b.id) && el('div', {}, `Last opened: chapter ${places.get(b.id).ch + 1} of ${b.count}`));
+    const card = b => bookCard(b, places, showLibrary);
     const pinned = sorted.filter(b => b.pinned), rest = sorted.filter(b => !b.pinned);
     list.replaceChildren(...(pinned.length
       ? [el('h2', {}, 'Pinned'), ...pinned.map(card), ...(rest.length ? [el('h2', {}, 'Everything else'), ...rest.map(card)] : [])]
@@ -313,9 +329,12 @@ async function showLibrary() {
   sort.value = SORTS[localStorage.getItem('sort')] ? localStorage.getItem('sort') : 'added';
   const flip = btn('⇅ Reverse', () => { localStorage.setItem('reverse', localStorage.getItem('reverse') === '1' ? '0' : '1'); draw(); });
   const search = el('input', { type: 'search', placeholder: 'Search title, author, tag', value: filter.q, oninput: e => { filter.q = e.target.value; draw(); } });
-  app.replaceChildren(el('h1', {}, 'Shelf'),
+  const adding = el('div', { className: 'row', hidden: !addOpen && books.length > 0 },
+    btn('Import file', () => picker.click(), 'primary'), btn('Import folder', () => folder.click()), btn('Paste story', pasteStory));
+  const plus = btn('+', () => { adding.hidden = !adding.hidden; addOpen = !adding.hidden; plus.ariaExpanded = String(addOpen); }, 'plus');
+  plus.ariaLabel = 'Add stories';
+  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf'), plus), adding, tabs('library'),
     el('div', { className: 'row' },
-      btn('Import file', () => picker.click(), 'primary'), btn('Import folder', () => folder.click()), btn('Paste story', pasteStory),
       btn(activeFilters() ? `Filter (${activeFilters()})` : 'Filter', () => filterSheet(books)), btn('Back up', backup)),
     picker, folder, search, el('div', { className: 'row sort' }, sort, flip), list);
   draw();
@@ -385,12 +404,13 @@ async function showBook(id) {
   const [b, content, place, notes] = [await get('books', id), await get('content', id), await get('places', id), await all('notes')];
   const mine = notes.filter(n => n.bookId === id).sort((x, y) => x.ch - y.ch || x.para - y.para);
   app.replaceChildren(
-    el('div', { className: 'row' }, btn('‹ Library', showLibrary)),
+    el('div', { className: 'row' }, btn('‹ ' + back.label, back.go)),
     el('h1', {}, b.title), el('div', { className: 'muted' }, b.author),
     el('p', {}, b.summary),
     el('div', { className: 'row' },
       btn(place ? `Continue chapter ${place.ch + 1}` : 'Start reading', () => showReader(id, place?.ch || 0, place?.para || 0), 'primary'),
       btn(b.pinned ? 'Unpin' : 'Pin to top', async () => { b.pinned = !b.pinned; await put('books', b); showBook(id); }),
+      btn('Collections', () => chooseCollections(b)),
       btn('Edit details', () => editTags(b)),
       btn('Save a copy', () => shareFile(b.title.replace(/[^\p{L}\p{N} _-]/gu, '') + '.html',
         `<!DOCTYPE html><meta charset="utf-8"><title>${esc(b.title)}</title><h1>${esc(b.title)}</h1>` +
@@ -414,7 +434,8 @@ async function showBook(id) {
       if (!confirm(`Delete "${b.title}" and its bookmarks and comments?`)) return;
       for (const n of mine) await del('notes', n.id);
       for (const s of ['books', 'content', 'places']) await del(s, id);
-      showLibrary();
+      for (const c of await all('collections')) if (c.books.includes(id)) await put('collections', { ...c, books: c.books.filter(x => x !== id) });
+      back.go();
     })));
   scrollTo(0, 0);
 }
@@ -432,6 +453,82 @@ function editTags(b) {
       b.series = [...first, ...(b.series || []).slice(1)];
       await put('books', b); sheet.close(); showBook(b.id);
     }, 'primary'));
+}
+
+/* ---------- collections ---------- */
+const byName = list => list.sort((a, b) => a.name.localeCompare(b.name));
+function nameForm(label, value, onSave) {
+  const input = el('input', { value, placeholder: 'Collection name' });
+  return [input, btn(label, () => { const name = input.value.trim(); if (name) onSave(name); }, 'primary')];
+}
+function checkList(rows) {
+  return rows.map(([label, checked, onChange]) => {
+    const box = el('input', { type: 'checkbox', checked, onchange: () => onChange(box.checked) });
+    return el('label', { className: 'check' }, box, el('span', {}, label));
+  });
+}
+async function setMember(cid, bookId, inIt) {
+  const c = await get('collections', cid);
+  c.books = c.books.filter(x => x !== bookId);
+  if (inIt) c.books.push(bookId);
+  await put('collections', c);
+}
+
+async function showCollections() {
+  stopTracking();
+  const list = byName(await all('collections'));
+  app.replaceChildren(el('div', { className: 'head' }, el('h1', {}, 'Shelf')), tabs('collections'),
+    el('div', { className: 'row' }, btn('New collection', () => openSheet(el('h2', {}, 'New collection'),
+      nameForm('Create', '', async name => {
+        const id = uid();
+        await put('collections', { id, name, books: [] });
+        sheet.close(); showCollection(id);
+      })), 'primary')),
+    ...list.map(c => el('div', { className: 'card', onclick: () => showCollection(c.id) },
+      el('h2', {}, c.name), el('div', { className: 'muted' }, c.books.length === 1 ? '1 story' : c.books.length + ' stories'))),
+    ...(list.length ? [] : [el('p', { className: 'muted' }, 'No collections yet.')]));
+  scrollTo(0, 0);
+}
+
+async function showCollection(cid) {
+  stopTracking();
+  const c = await get('collections', cid);
+  if (!c) return showCollections();
+  const books = sortBooks(await all('books'), SORTS[localStorage.getItem('sort')] ? localStorage.getItem('sort') : 'added', localStorage.getItem('reverse') === '1');
+  const places = new Map((await all('places')).map(p => [p.id, p]));
+  const members = books.filter(b => c.books.includes(b.id));
+  app.replaceChildren(
+    el('div', { className: 'row' }, btn('‹ Collections', showCollections)),
+    el('h1', {}, c.name),
+    el('div', { className: 'row' },
+      btn('Add or remove stories', () => {
+        openSheet(el('h2', {}, 'Stories in this collection'),
+          books.length ? checkList(books.map(b => [b.title, c.books.includes(b.id), async on => {
+            await setMember(cid, b.id, on);
+            c.books = (await get('collections', cid)).books;
+          }])) : el('p', {}, 'Import a story first.'));
+        sheet.onclose = () => { sheet.onclose = null; showCollection(cid); };
+      }, 'primary'),
+      btn('Rename', () => openSheet(el('h2', {}, 'Rename collection'),
+        nameForm('Save', c.name, async name => { await put('collections', { ...c, name }); sheet.close(); showCollection(cid); }))),
+      btn('Delete', async () => {
+        if (!confirm(`Delete the collection "${c.name}"? The stories stay in your library.`)) return;
+        await del('collections', cid); showCollections();
+      })),
+    ...members.map(b => bookCard(b, places, () => showCollection(cid))),
+    ...(members.length ? [] : [el('p', { className: 'muted' }, 'Nothing here yet.')]));
+  scrollTo(0, 0);
+}
+
+async function chooseCollections(b) {
+  const list = byName(await all('collections'));
+  openSheet(el('h2', {}, 'Collections'),
+    checkList(list.map(c => [c.name, c.books.includes(b.id), on => setMember(c.id, b.id, on)])),
+    el('p', { className: 'muted' }, 'Or start a new one:'),
+    nameForm('Create and add', '', async name => {
+      await put('collections', { id: uid(), name, books: [b.id] });
+      chooseCollections(b);
+    }));
 }
 
 /* ---------- reader ---------- */
