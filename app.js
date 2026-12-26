@@ -174,11 +174,23 @@ async function parseEPUB(buffer, name) {
   return book;
 }
 
-async function saveBook(book) {
-  const id = uid();
+function countWords(book) {
   const d = el('div');
   d.innerHTML = book.chapters.map(c => c.html.replace(/>/g, '> ')).join(' ');
-  const words = (d.textContent.match(/\S+/g) || []).length;
+  return (d.textContent.match(/\S+/g) || []).length;
+}
+// Two copies count as the same book when title, author and length all match.
+const bookKey = (b, words) => JSON.stringify([b.title.toLowerCase(), b.author.toLowerCase(), words]);
+
+// Returns the new id, or null if "known" shows the book is already on the shelf.
+async function saveBook(book, known) {
+  const words = countWords(book);
+  if (known) {
+    const key = bookKey(book, words);
+    if (known.has(key)) return null;
+    known.add(key);
+  }
+  const id = uid();
   const { chapters, ...meta } = book;
   await put('content', { id, chapters });
   await put('books', { ...meta, id, words, count: chapters.length, added: Date.now() });
@@ -186,21 +198,31 @@ async function saveBook(book) {
   return id;
 }
 
-async function importFiles(files) {
+async function importFiles(files, fromFolder) {
   const failed = [];
+  let known, added = 0, skipped = 0;
+  if (fromFolder) {
+    // A folder can hold anything, so take only story files (backups go through "Import file").
+    files = files.filter(f => /\.(epub|html?|txt|md)$/i.test(f.name));
+    known = new Set((await all('books')).map(b => bookKey(b, b.words)));
+  }
+  const save = async book => { if (await saveBook(book, known)) added++; else skipped++; };
   for (const f of files) {
     try {
       if (/\.json$/i.test(f.name)) await restore(JSON.parse(await f.text()));
-      else if (/\.epub$/i.test(f.name)) await saveBook(await parseEPUB(await f.arrayBuffer(), f.name));
-      else if (/\.html?$/i.test(f.name)) await saveBook(parseHTML(await f.text(), f.name));
+      else if (/\.epub$/i.test(f.name)) await save(await parseEPUB(await f.arrayBuffer(), f.name));
+      else if (/\.html?$/i.test(f.name)) await save(parseHTML(await f.text(), f.name));
       else if (/\.(txt|md)$/i.test(f.name)) {
         const title = f.name.replace(/\.[^.]+$/, '');
-        await saveBook({ title, author: '', summary: '', tags: emptyTags(), chapters: [{ title, html: textToHTML(await f.text()) }] });
+        await save({ title, author: '', summary: '', tags: emptyTags(), chapters: [{ title, html: textToHTML(await f.text()) }] });
       } else throw new Error('Use an EPUB, HTML, TXT or MD file (AO3 offers EPUB and HTML).');
     } catch (e) { failed.push(f.name + ': ' + e.message); }
   }
   await showLibrary();
-  if (failed.length) openSheet(el('h2', {}, 'Could not import'), failed.map(m => el('p', {}, m)));
+  const errors = failed.length ? [el('h2', {}, 'Could not import'), ...failed.map(m => el('p', {}, m))] : [];
+  if (fromFolder) openSheet(el('h2', {}, 'Folder import'),
+    el('p', {}, files.length ? `Added ${added}. Skipped ${skipped} already on your shelf.` : 'No story files found in that folder.'), errors);
+  else if (failed.length) openSheet(errors);
 }
 
 /* ---------- backup ---------- */
@@ -249,12 +271,13 @@ async function showLibrary() {
     if (!shown.length) list.append(el('p', { className: 'muted' }, books.length ? 'No books match.' : 'No books yet. Import a file or paste a story.'));
   };
   const picker = el('input', { type: 'file', multiple: true, hidden: true, onchange: e => importFiles([...e.target.files]) });
+  const folder = el('input', { type: 'file', hidden: true, webkitdirectory: true, onchange: e => importFiles([...e.target.files], true) });
   const search = el('input', { type: 'search', placeholder: 'Search title, author, tag', value: filter.q, oninput: e => { filter.q = e.target.value; draw(); } });
   app.replaceChildren(el('h1', {}, 'Shelf'),
     el('div', { className: 'row' },
-      btn('Import file', () => picker.click(), 'primary'), btn('Paste story', pasteStory),
+      btn('Import file', () => picker.click(), 'primary'), btn('Import folder', () => folder.click()), btn('Paste story', pasteStory),
       btn(filter.tags.size ? `Filter (${filter.tags.size})` : 'Filter', () => filterSheet(books)), btn('Back up', backup)),
-    picker, search, list);
+    picker, folder, search, list);
   draw();
 }
 
