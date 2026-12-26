@@ -504,7 +504,17 @@ function settingsSheet() {
 }
 
 /* ---------- library ---------- */
-const bookTags = b => KINDS.flatMap(([k]) => b.tags[k].map(t => k + '|' + t));
+// One fandom gets written several ways, and the filter treats them as one. The last name
+// after any "|" counts, without an anime or manga label. Names that still differ go in this list.
+const FANDOM_ALIASES = {
+  'my hero academia': 'My Hero Academia', 'boku no hero academia': 'My Hero Academia',
+  '僕のヒーローアカデミア': 'My Hero Academia', 'bnha': 'My Hero Academia', 'mha': 'My Hero Academia',
+};
+function fandomName(n) {
+  const name = n.split('|').pop().replace(/\s*\((anime|manga|anime\s*(&|and)\s*manga)\)\s*$/i, '').trim() || n;
+  return FANDOM_ALIASES[name.toLowerCase()] || name;
+}
+const bookTags = b => KINDS.flatMap(([k]) => b.tags[k].map(t => k + '|' + (k === 'fandom' ? fandomName(t) : t)));
 
 let addOpen = false;
 let back = { label: 'Library', go: () => showLibrary() }; // where the book page returns to
@@ -705,7 +715,7 @@ function matches(b, places) {
   const tags = bookTags(b);
   for (const [key, mode] of filter.tags) if (tags.includes(key) !== (mode === 'on')) return false;
   const q = filter.q.toLowerCase();
-  return !q || [b.title, b.author, b.summary, seriesText(b), b.note || '', ...tags].join(' ').toLowerCase().includes(q);
+  return !q || [b.title, b.author, b.summary, seriesText(b), b.note || '', ...b.tags.fandom, ...tags].join(' ').toLowerCase().includes(q);
 }
 const activeFilters = () => filter.tags.size + filter.status.size +
   [filter.source !== 'all', filter.length !== 'any', filter.done !== 'any'].filter(Boolean).length;
@@ -727,7 +737,12 @@ let filterTab = 'filters';
 
 // Every tag of one kind. Long AO3 names are shortened, unless two would then look the same.
 function tagList(books, kind) {
-  const short = { fandom: shortName, relationship: shortShip, character: shortName }[kind] || (n => n);
+  if (kind === 'fandom') { // one button however it was written; searching finds any spelling
+    const found = new Map();
+    for (const n of books.flatMap(b => b.tags.fandom)) found.set(fandomName(n), (found.get(fandomName(n)) || '') + ' ' + n);
+    return [...found].map(([label, name]) => ({ key: 'fandom|' + label, name, label })).sort((a, b) => a.label.localeCompare(b.label));
+  }
+  const short = { relationship: shortShip, character: shortName }[kind] || (n => n);
   const names = [...new Set(books.flatMap(b => b.tags[kind]))];
   const uses = new Map();
   for (const n of names) uses.set(short(n), (uses.get(short(n)) || 0) + 1);
