@@ -59,10 +59,10 @@ function sortBooks(books, key, reverse) {
 
 /* ---------- storage ---------- */
 let db;
-const STORES = ['books', 'content', 'places', 'notes', 'collections', 'ideas'];
+const STORES = ['books', 'content', 'places', 'notes', 'collections', 'ideas', 'folders'];
 function openDB() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('shelf', 3);
+    const r = indexedDB.open('shelf', 4);
     r.onupgradeneeded = () => {
       for (const s of STORES) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s, { keyPath: 'id' });
     };
@@ -1094,8 +1094,8 @@ async function chapterSheet(id) {
 
 /* ---------- collections ---------- */
 const byName = list => list.sort((a, b) => a.name.localeCompare(b.name));
-function nameForm(label, value, onSave) {
-  const input = el('input', { value, placeholder: 'Collection name' });
+function nameForm(label, value, onSave, hint = 'Collection name') {
+  const input = el('input', { value, placeholder: hint });
   return [input, btn(label, () => { const name = input.value.trim(); if (name) onSave(name); }, 'primary')];
 }
 function checkList(rows) {
@@ -1219,60 +1219,148 @@ async function chooseCollections(b) {
 
 /* ---------- story ideas ---------- */
 const KIND_OF_IDEA = { write: '✎ To write', find: '⌕ To find' };
-const ideaFilter = { kind: 'all', q: '' };
+const ideaFilter = { kind: 'all', q: '', all: '' }; // q searches one folder, all searches them all
 
+// Ideas live in folders. Unsorted has no record of its own (its id is ''), so it is always there,
+// and an idea with no folder, or whose folder is gone, shows up in it.
+const UNSORTED = 'Unsorted';
+const folderOf = (idea, folders) => folders.some(f => f.id === idea.folder) ? idea.folder : '';
+const ideaCount = n => n === 1 ? '1 idea' : n + ' ideas';
+const newestFirst = (a, b) => a.done - b.done || b.added - a.added;
+const ideaMatches = (i, q) => !q || [i.title, i.text, i.tags].join(' ').toLowerCase().includes(q.toLowerCase());
+const folderIcon = () => drawing('foldericon', [['path', { d: 'M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' }]]);
+function folderForm(title, button, value, save) {
+  openSheet(el('h2', {}, title), nameForm(button, value, name => {
+    if (name.toLowerCase() === UNSORTED.toLowerCase()) { alert('There is already an Unsorted folder.'); return; }
+    save(name);
+  }, 'Folder name'));
+}
+
+function ideaCard(i, onclick, folderName) {
+  const tags = (i.tags || '').split(',').map(t => t.trim()).filter(Boolean);
+  const kind = (i.kind === 'write' ? 'To write' : 'To find') + (i.done ? (i.kind === 'write' ? ' · ✓ Written' : ' · ✓ Found') : '');
+  return el('div', { className: i.done ? 'card tidy idea done' : 'card tidy idea', onclick },
+    el('div', { className: 'kind ' + i.kind }, kind),
+    el('h2', {}, i.title || 'Untitled idea'),
+    i.text ? el('div', { className: 'preview muted' }, i.text) : null,
+    tags.length ? el('div', { className: 'chips' }, tags.map(t => el('span', { className: 'chip' }, t))) : null,
+    folderName ? el('div', { className: 'muted infolder' }, 'In ' + folderName) : null);
+}
+
+// The Ideas tab: a page of folders. Searching here looks through every folder.
 async function showIdeas() {
   stopTracking();
-  const ideas = (await all('ideas')).sort((a, b) => a.done - b.done || b.added - a.added);
+  const folders = byName(await all('folders'));
+  const ideas = (await all('ideas')).sort(newestFirst);
+  const list = el('div');
+  const open = id => { ideaFilter.kind = 'all'; ideaFilter.q = ''; showFolder(id).then(() => scrollTo(0, 0)); };
+  const row = (id, name) => btn([folderIcon(),
+    el('span', { className: 'collname' }, el('strong', { className: 'serif' }, name),
+      el('span', { className: 'muted' }, ideaCount(ideas.filter(i => folderOf(i, folders) === id).length))),
+    el('span', { className: 'muted', ariaHidden: 'true' }, '›')], () => open(id), 'collrow');
+  const draw = () => {
+    if (!ideaFilter.all) return list.replaceChildren(row('', UNSORTED), ...folders.map(f => row(f.id, f.name)));
+    const shown = ideas.filter(i => ideaMatches(i, ideaFilter.all));
+    list.replaceChildren(...shown.map(i => ideaCard(i, () => ideaSheet(i, '', showIdeas),
+      folders.find(f => f.id === i.folder)?.name || UNSORTED)));
+    if (!shown.length) list.append(el('p', { className: 'muted' }, 'No ideas match.'));
+  };
+  const create = () => folderForm('New folder', 'Create', '', async name => {
+    const id = uid();
+    await put('folders', { id, name });
+    sheet.close(); open(id);
+  });
+  const search = el('input', { type: 'search', placeholder: 'Search all ideas', ariaLabel: 'Search all ideas', value: ideaFilter.all, oninput: e => { ideaFilter.all = e.target.value; draw(); } });
+  app.replaceChildren(header(addButton('New folder', create)), tabs('ideas'),
+    el('div', { className: 'findrow' }, search),
+    el('div', { className: 'row' }, btn('+ New idea', () => ideaSheet(null, '', showIdeas), 'primary wide')),
+    list);
+  draw();
+}
+
+async function showFolder(id) {
+  stopTracking();
+  const folders = byName(await all('folders'));
+  const folder = folders.find(f => f.id === id);
+  if (id && !folder) return showIdeas();
+  const name = folder ? folder.name : UNSORTED;
+  const ideas = (await all('ideas')).sort(newestFirst);
+  const mine = ideas.filter(i => folderOf(i, folders) === id);
+  const again = () => showFolder(id);
+
+  const rename = () => folderForm('Rename folder', 'Save', name, async to => {
+    await put('folders', { ...folder, name: to }); sheet.close(); again();
+  });
+  const remove = async () => {
+    if (!confirm(`Delete the folder "${name}"?` + (mine.length ? ` Its ${ideaCount(mine.length)} will move to Unsorted.` : ''))) return;
+    for (const i of mine) await put('ideas', { ...i, folder: '' }); // move first, so none are left behind
+    await del('folders', id); sheet.close(); showIdeas();
+  };
+  const more = folder && btn('⋯', () => openSheet(el('h2', {}, name),
+    el('div', { className: 'row' }, btn('Rename', rename), btn('Delete folder', remove))), 'plus');
+  if (more) more.ariaLabel = 'Rename or delete folder';
+  // Ticking moves an idea here; unticking puts it back where it was, or in Unsorted.
+  const choose = () => {
+    openSheet(el('h2', {}, 'Ideas in ' + name),
+      el('p', { className: 'muted' }, 'Tick ideas to move them into this folder.'),
+      checkList(ideas.map(i => {
+        const from = folderOf(i, folders);
+        const where = from === id ? '' : ' · in ' + (folders.find(f => f.id === from)?.name || UNSORTED);
+        return [(i.title || i.text.split('\n')[0] || 'Untitled idea') + where, from === id,
+          on => put('ideas', { ...i, folder: on ? id : from === id ? '' : from })];
+      })));
+    sheet.onclose = () => { sheet.onclose = null; again(); };
+  };
+
   const list = el('div');
   const pills = [['all', 'All'], ['write', 'To write'], ['find', 'To find']].map(([value, label]) => {
     const pill = btn(label, () => { ideaFilter.kind = value; draw(); }, 'pill');
     pill.dataset.value = value;
     return pill;
   });
-  const card = i => {
-    const tags = (i.tags || '').split(',').map(t => t.trim()).filter(Boolean);
-    return el('div', { className: i.done ? 'card tidy idea done' : 'card tidy idea', onclick: () => ideaSheet(i) },
-      el('div', { className: 'kind ' + i.kind }, (i.kind === 'write' ? 'To write' : 'To find') + (i.done ? (i.kind === 'write' ? ' · ✓ Written' : ' · ✓ Found') : '')),
-      el('h2', {}, i.title || 'Untitled idea'),
-      i.text ? el('div', { className: 'preview muted' }, i.text) : null,
-      tags.length ? el('div', { className: 'chips' }, tags.map(t => el('span', { className: 'chip' }, t))) : null);
-  };
   const draw = () => {
-    const q = ideaFilter.q.toLowerCase();
-    const shown = ideas.filter(i => (ideaFilter.kind === 'all' || i.kind === ideaFilter.kind) &&
-      (!q || [i.title, i.text, i.tags].join(' ').toLowerCase().includes(q)));
+    const shown = mine.filter(i => (ideaFilter.kind === 'all' || i.kind === ideaFilter.kind) && ideaMatches(i, ideaFilter.q));
     pills.forEach(x => { x.ariaPressed = String(x.dataset.value === ideaFilter.kind); });
-    list.replaceChildren(...shown.map(card));
-    if (!shown.length) list.append(el('p', { className: 'muted' }, ideas.length ? 'No ideas match.' : 'No ideas yet. Tap + to add one.'));
+    list.replaceChildren(...shown.map(i => ideaCard(i, () => ideaSheet(i, id, again))));
+    if (!shown.length) list.append(el('p', { className: 'muted' }, mine.length ? 'No ideas match.' : 'No ideas in this folder yet.'));
   };
-  const search = el('input', { type: 'search', placeholder: 'Search ideas', ariaLabel: 'Search ideas', value: ideaFilter.q, oninput: e => { ideaFilter.q = e.target.value; draw(); } });
-  app.replaceChildren(header(addButton('New idea', () => ideaSheet())), tabs('ideas'),
-    el('div', { className: 'findrow' }, search), el('div', { className: 'pills' }, pills), list);
+  const search = el('input', { type: 'search', placeholder: 'Search this folder', ariaLabel: 'Search this folder', value: ideaFilter.q, oninput: e => { ideaFilter.q = e.target.value; draw(); } });
+  app.replaceChildren(...[
+    el('div', { className: 'topline' }, btn('‹ Ideas', showIdeas), more),
+    el('h1', { className: 'serif' }, name),
+    el('div', { className: 'muted' }, ideaCount(mine.length)),
+    el('div', { className: 'row' }, btn('+ New idea', () => ideaSheet(null, id, again), 'primary wide')),
+    folder && ideas.length > 0 && el('div', { className: 'row' }, btn('Move ideas here', choose, 'wide')),
+    el('div', { className: 'findrow' }, search), el('div', { className: 'pills' }, pills), list].filter(Boolean));
   draw();
 }
 
 // Saves as you type, so closing the pop-up never loses anything.
-function ideaSheet(existing) {
-  const idea = existing ? { ...existing } : { id: uid(), kind: ideaFilter.kind === 'find' ? 'find' : 'write', title: '', text: '', tags: '', done: false, added: Date.now() };
+async function ideaSheet(existing, folder, back) {
+  const folders = byName(await all('folders'));
+  const idea = existing ? { ...existing } : { id: uid(), kind: ideaFilter.kind === 'find' ? 'find' : 'write', title: '', text: '', tags: '', done: false, added: Date.now(), folder };
   const save = () => (idea.title.trim() || idea.text.trim() || idea.tags.trim()) ? put('ideas', idea) : del('ideas', idea.id);
   const field = (tag, key, props) => el(tag, { ...props, value: idea[key], oninput: e => { idea[key] = e.target.value; save(); } });
   const done = el('input', { type: 'checkbox', checked: idea.done, onchange: () => { idea.done = done.checked; save(); } });
   const doneText = el('span', {});
   const label = () => { doneText.textContent = idea.kind === 'write' ? 'Written' : 'Found'; };
   label();
+  const where = el('select', { onchange: () => { idea.folder = where.value; save(); } },
+    [{ id: '', name: UNSORTED }, ...folders].map(f => el('option', { value: f.id }, f.name)));
+  where.value = folderOf(idea, folders);
   openSheet(el('h2', {}, existing ? 'Edit idea' : 'New idea'),
     choice(Object.entries(KIND_OF_IDEA), idea.kind, v => { idea.kind = v; label(); save(); }),
     field('input', 'title', { placeholder: 'Short title' }),
     field('textarea', 'text', { rows: 6, placeholder: 'The idea, or what you remember about the story' }),
     field('input', 'tags', { placeholder: 'Fandom, ship, tropes' }),
+    el('label', { className: 'folderpick' }, 'Folder', where),
     el('label', { className: 'check' }, done, doneText),
     el('div', { className: 'row' }, btn('Done', () => sheet.close(), 'primary'),
       existing ? btn('Delete idea', async () => {
         if (!confirm('Delete this idea?')) return;
         await del('ideas', idea.id); sheet.close();
       }) : null));
-  sheet.onclose = () => { sheet.onclose = null; showIdeas(); };
+  sheet.onclose = () => { sheet.onclose = null; back(); };
 }
 
 /* ---------- search inside stories ---------- */
